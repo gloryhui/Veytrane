@@ -873,9 +873,9 @@ impl Render for TextField {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move));
         if self.concurrency_value_input {
-            field.line_height(px(18.)).text_size(px(12.)).child(
+            field.line_height(px(16.)).text_size(px(12.)).child(
                 div()
-                    .h(px(24.))
+                    .h(px(20.))
                     .w_full()
                     .px(px(4.))
                     .bg(white())
@@ -2241,7 +2241,7 @@ impl DesktopShell {
         let focused = field.focus_handle(cx).is_focused(window);
         let frame = div()
             .w(px(42.))
-            .h(px(28.))
+            .h(px(24.))
             .flex()
             .items_center()
             .px(px(4.))
