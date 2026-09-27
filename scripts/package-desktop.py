@@ -209,7 +209,7 @@ def main():
     parser.add_argument('--binary', type=Path, required=True)
     parser.add_argument('--target', choices=TARGETS, required=True)
     parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--app-only', action='store_true', help='macOS only: output a runnable .app without full dependency source archives')
+    parser.add_argument('--app-only', action='store_true', help='output a lightweight native package without full dependency source archives')
     parser.add_argument('--allow-dirty', action='store_true', help='local preflight only, explicitly marks non-candidate metadata')
     args = parser.parse_args()
     output = args.output.resolve()
@@ -220,8 +220,8 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     if platform.system() != TARGETS[args.target][0]:
         parser.error('packaging must execute on the actual native platform')
-    if args.app_only and args.target != 'aarch64-apple-darwin':
-        parser.error('--app-only is supported only for native Apple Silicon macOS packages')
+    if args.app_only and args.target not in {'aarch64-apple-darwin', 'x86_64-pc-windows-msvc'}:
+        parser.error('--app-only is supported only for native macOS and Windows packages')
     head = run(['git', 'rev-parse', 'HEAD'])
     dirty = bool(run(['git', 'status', '--porcelain']))
     if dirty and not args.allow_dirty:
@@ -306,9 +306,11 @@ def main():
             raise ValueError('expected verified ad-hoc signature without a certificate')
         signing = {'status': 'ad-hoc (no developer certificate)', 'notarization': 'not notarized', 'certificate': None}
     if args.app_only:
-        app_bytes = sum(item.stat().st_size for item in app.rglob('*') if item.is_file())
-        print(json.dumps({'result': 'APP_ONLY', 'app': str(app), 'build_sha': head,
-                          'target': args.target, 'app_bytes': app_bytes,
+        artifact = app if platform.system() == 'Darwin' else package
+        artifact_bytes = sum(item.stat().st_size for item in artifact.rglob('*') if item.is_file())
+        print(json.dumps({'result': 'APP_ONLY', 'artifact': str(artifact), 'executable': str(executable),
+                          'build_sha': head,
+                          'target': args.target, 'app_bytes': artifact_bytes,
                           'dependency_packages_with_license_declarations': dependencies,
                           'signing': signing}, ensure_ascii=False))
         return

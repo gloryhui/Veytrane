@@ -50,13 +50,18 @@ For a traditional CMD/double-click entry:
 packaging\windows-x64\build.cmd -Output "%USERPROFILE%\p2p-file-builds\acceptance win"
 ```
 
-The script requires a clean Git worktree, runs `scripts/package-desktop-tests.py`, performs the locked release GUI build, then calls `scripts/package-desktop.py` and `scripts/verify-desktop-package.py`. Output must be outside the repository. Existing non-empty output directories are rejected, never overwritten.
+The default Windows build uses the shared `--app-only` mode: it produces a lightweight runnable directory containing `p2p-desktop.exe`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, and dependency license/notice text. It does not produce a ZIP, `candidate.json`, or full dependency source archives. The script requires a clean Git worktree, runs `scripts/package-desktop-tests.py`, performs the locked release GUI build, and then calls `scripts/package-desktop.py`. Output must be outside the repository. Existing non-empty output directories are rejected, never overwritten.
 
-The output includes the ZIP, `candidate.json`, and its shared-core `.sha256` sidecar. The build summary reports build SHA, target, ZIP path and SHA256, executable path, and the package builder's actual Authenticode result.
+For the complete auditable ZIP candidate, opt in explicitly:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\packaging\windows-x64\build.ps1 -FullCandidate -Output "$env:USERPROFILE\p2p-file-builds\acceptance candidate"
+```
+`-FullCandidate` also runs `scripts/verify-desktop-package.py` and produces the ZIP, `candidate.json`, and its shared-core `.sha256` sidecar.
 
 ## Signing
 
-Candidates are currently **NotSigned**. They do not have an Authenticode certificate. The doctor checks that the PowerShell signature API used by the shared package builder works; the packager records the actual candidate status and refuses unexpected signing states.
+The app-only executable and full candidates are currently **NotSigned**. They do not have an Authenticode certificate. The doctor checks that the PowerShell signature API used by the shared package builder works; the packager records the actual status and refuses unexpected signing states.
 
 ## Common problems
 

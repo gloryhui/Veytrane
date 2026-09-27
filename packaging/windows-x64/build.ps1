@@ -2,6 +2,7 @@
 [CmdletBinding()]
 param(
     [string]$Output,
+    [switch]$FullCandidate,
     [switch]$Help
 )
 
@@ -11,8 +12,9 @@ $RepoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 $HelperPath = Join-Path $PSScriptRoot 'desktop-build-env.ps1'
 
 if ($Help) {
-    Write-Host 'Usage: build.ps1 [-Output PATH]'
-    Write-Host 'Builds a native x64 Windows GUI candidate outside the repository.'
+    Write-Host 'Usage: build.ps1 [-Output PATH] [-FullCandidate]'
+    Write-Host 'Builds a lightweight native x64 Windows app-only package outside the repository.'
+    Write-Host 'Use -FullCandidate to create the complete ZIP audit candidate instead.'
     return
 }
 
@@ -70,7 +72,7 @@ function Resolve-BuildOutput {
         $resolved = [IO.Path]::GetFullPath($canonicalProbe)
     }
 
-    $repository = $RepoRoot.TrimEnd([char[]]@('\\', '/'))
+    $repository = $RepoRoot.TrimEnd([char[]]@('\', '/'))
     $repositoryPrefix = $repository + [IO.Path]::DirectorySeparatorChar
     if ([string]::Equals($resolved, $repository, [StringComparison]::OrdinalIgnoreCase) -or
         $resolved.StartsWith($repositoryPrefix, [StringComparison]::OrdinalIgnoreCase)) {
@@ -154,12 +156,34 @@ try {
     try {
         Invoke-NativeChecked -Executable $python.Path $packageTests
         Invoke-NativeChecked -Executable $cargo.Source 'build' '--locked' '--release' '--features' 'gui' '--bin' 'p2p-desktop' '--target' $Target
-        Invoke-NativeChecked -Executable $python.Path $packageScript '--binary' $binaryPath '--target' $Target '--output' $outputPath
-        $candidatePath = Join-Path $outputPath 'candidate.json'
-        Invoke-NativeChecked -Executable $python.Path $verifyScript $candidatePath
+        $packageArguments = @('--binary', $binaryPath, '--target', $Target, '--output', $outputPath)
+        if ($FullCandidate) {
+            Invoke-NativeChecked -Executable $python.Path $packageScript @packageArguments
+            $candidatePath = Join-Path $outputPath 'candidate.json'
+            Invoke-NativeChecked -Executable $python.Path $verifyScript $candidatePath
+        }
+        else {
+            $packageArguments += '--app-only'
+            Invoke-NativeChecked -Executable $python.Path $packageScript @packageArguments
+        }
     }
     finally {
         Pop-Location
+    }
+
+    if (-not $FullCandidate) {
+        $packagedExecutable = Join-Path $outputPath 'p2p-desktop.exe'
+        if (-not (Test-Path -LiteralPath $packagedExecutable -PathType Leaf)) {
+            throw "App-only package executable was not created: $packagedExecutable"
+        }
+        Write-Host 'APP-ONLY: lightweight Windows package; not a complete audit candidate.'
+        Write-Host ('build SHA: ' + $buildSha)
+        Write-Host ('target: ' + $Target)
+        Write-Host ('artifact path: ' + $outputPath)
+        Write-Host 'archive: not produced (app-only)'
+        Write-Host ('executable path: ' + $packagedExecutable)
+        Write-Host 'Authenticode status: NotSigned (unsigned)'
+        exit 0
     }
 
     $candidate = Get-Content -LiteralPath $candidatePath -Raw | ConvertFrom-Json -ErrorAction Stop

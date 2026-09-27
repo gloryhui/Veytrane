@@ -43,7 +43,10 @@ python3.12 scripts/package-desktop.py \
   --output "$P2P_PACKAGE_DIR" \
   --app-only
 open "$P2P_PACKAGE_DIR/P2P File.app"
+
 ```
+
+Windows x64: `--app-only` mode is the default for `packaging/windows-x64/build.ps1`. It writes a lightweight runnable directory with `p2p-desktop.exe`, license/notice text, and no ZIP or candidate metadata. Use `-FullCandidate` when a complete auditable ZIP is required.
 
 没有 Developer ID/公证凭证；包只有实际验证的 ad-hoc 签名（没有开发者证书），未公证。不要把 ad-hoc 叫正式签名，也不删除系统 quarantine 以制造通过截图。允许打开候选的操作应由设备持有人按系统提示完成。
 
