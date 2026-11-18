@@ -1305,6 +1305,7 @@ async fn run_session(
     let mut signal_server = config.signal_server;
     let mut signal_tls = config.signal_tls;
     let mut signal_generation = 0u64;
+    let mut signal_candidates = network.local_candidates.clone();
     let mut connect_task: Option<tokio::task::AbortHandle> = None;
     let mut reconnect_sleep: Option<Pin<Box<Sleep>>> = None;
     let mut reconnect_attempt = 0u32;
@@ -1316,7 +1317,7 @@ async fn run_session(
     start_signal_connect(
         &identity,
         (&signal_server, signal_tls.as_ref()),
-        &network.local_candidates,
+        &signal_candidates,
         signal_generation,
         input_tx.clone(),
         &mut connect_task,
@@ -1350,6 +1351,27 @@ async fn run_session(
     }
 
     while !session_shutdown {
+        let candidates = recovery_signal_candidates(&network, &recovery_networks);
+        if candidates != signal_candidates {
+            signal_candidates = candidates;
+            signal_generation = signal_generation.wrapping_add(1);
+            signal = None;
+            if let Some(task) = connect_task.take() {
+                task.abort();
+            }
+            enqueue_pending_lookups(&peers, &mut queued_lookups);
+            if reconnect_sleep.is_none() {
+                start_signal_connect(
+                    &identity,
+                    (&signal_server, signal_tls.as_ref()),
+                    &signal_candidates,
+                    signal_generation,
+                    input_tx.clone(),
+                    &mut connect_task,
+                    &mut session_tasks,
+                );
+            }
+        }
         enum Wake {
             Command(Option<SessionCommand>),
             Signal(Result<SignalMessage>),
@@ -2859,7 +2881,9 @@ async fn run_session(
                 };
                 fresh_lookup_peers.insert(peer);
                 emit_peer_state(&events, peer, generation, PeerLifecycle::PeerPending).await;
-                if let Some(client) = signal.as_ref() {
+                if recovery_signal_candidates(&network, &recovery_networks) != signal_candidates {
+                    queued_lookups.push_back((peer, generation));
+                } else if let Some(client) = signal.as_ref() {
                     if client.request_lookup(peer).await.is_err() {
                         queued_lookups.push_back((peer, generation));
                         signal = None;
@@ -2874,7 +2898,7 @@ async fn run_session(
                 } else {
                     queued_lookups.push_back((peer, generation));
                 }
-                warn!(peer = %peer.short(), route, "peer recovery prepared fresh socket; matching only this peer with primary candidates unchanged");
+                warn!(peer = %peer.short(), route, "peer recovery prepared a fresh socket and queued a new pairing");
                 let _ = events
                     .send(SessionEvent::Diagnostic(format!(
                         "设备 {} 已准备独立恢复路径，正在重新匹配；其他设备连接保持",
@@ -3041,10 +3065,11 @@ async fn run_session(
                     },
                 )
                 .await;
+                signal_candidates = network.local_candidates.clone();
                 start_signal_connect(
                     &identity,
                     (&signal_server, signal_tls.as_ref()),
-                    &network.local_candidates,
+                    &signal_candidates,
                     signal_generation,
                     input_tx.clone(),
                     &mut connect_task,
@@ -3209,10 +3234,11 @@ async fn run_session(
                         },
                     )
                     .await;
+                    signal_candidates = network.local_candidates.clone();
                     start_signal_connect(
                         &identity,
                         (&signal_server, signal_tls.as_ref()),
-                        &network.local_candidates,
+                        &signal_candidates,
                         signal_generation,
                         input_tx.clone(),
                         &mut connect_task,
@@ -4581,7 +4607,7 @@ async fn run_session(
                 start_signal_connect(
                     &identity,
                     (&signal_server, signal_tls.as_ref()),
-                    &network.local_candidates,
+                    &signal_candidates,
                     signal_generation,
                     input_tx.clone(),
                     &mut connect_task,
@@ -4744,6 +4770,36 @@ async fn release_unused_recovery_networks(
             entry.shutdown().await;
         }
     }
+}
+
+fn recovery_signal_candidates(
+    primary: &DesktopNetwork,
+    recovery: &HashMap<NodeId, RecoveryNetwork>,
+) -> Vec<Candidate> {
+    if recovery.is_empty() {
+        return primary.local_candidates.clone();
+    }
+    let mut recovery = recovery.values().collect::<Vec<_>>();
+    recovery.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.route));
+    let sources = std::iter::once(primary)
+        .chain(recovery.into_iter().map(|entry| &entry.network))
+        .collect::<Vec<_>>();
+    let mut candidates = Vec::new();
+    for index in 0..MAX_CANDIDATES {
+        for network in &sources {
+            if let Some(candidate) = network.local_candidates.get(index)
+                && !candidates.contains(candidate)
+            {
+                candidates.push(*candidate);
+                if candidates.len() == MAX_CANDIDATES {
+                    crate::discovery::signal::sort_candidates(&mut candidates);
+                    return candidates;
+                }
+            }
+        }
+    }
+    crate::discovery::signal::sort_candidates(&mut candidates);
+    candidates
 }
 
 fn retire_peer_listeners(

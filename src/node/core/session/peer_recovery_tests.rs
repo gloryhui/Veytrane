@@ -755,7 +755,7 @@ async fn failed_peer_automatically_recovers_without_breaking_another_peers_tcp_s
         });
 
         let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let stale = SignalingClient::connect_with_events(
+        let mut stale = SignalingClient::connect_with_events(
             &signal.to_string(),
             &c,
             vec![Candidate::host(blackhole.local_addr().unwrap())],
@@ -776,8 +776,28 @@ async fn failed_peer_automatically_recovers_without_breaking_another_peers_tcp_s
         .await
         .expect("transport failures must trigger automatic recovery despite a healthy third peer");
 
-        // Even an explicit address check from the healthy peer must observe the
-        // unchanged published primary candidates, including with an older peer.
+        let primary_port = healthy_b.remote_address().port();
+        time::timeout(Duration::from_secs(5), async {
+            loop {
+                let SignalMessage::PeerCandidates {
+                    node_id,
+                    candidates,
+                    ..
+                } = stale.next_event().await.unwrap()
+                else {
+                    continue;
+                };
+                if node_id == a.node_id()
+                    && candidates.iter().any(|c| c.addr.port() == primary_port)
+                    && candidates.iter().any(|c| c.addr.port() != primary_port)
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("automatic recovery must register the new UDP port before pairing");
+
         hb.connect_peer(a.node_id()).unwrap();
         let mut cc = local_config(signal);
         cc.network.families = crate::net::NetworkFamilies::Ipv4Only;
