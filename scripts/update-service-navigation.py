@@ -29,6 +29,7 @@ SERVICE_UI = {
     "ubuntu-postgresql": ("Ubuntu · PostgreSQL", "在 PostgreSQL 客户端中以远端 Ubuntu 地址和映射端口建立 TCP 连接；导航不提供连接凭据。", "应用", "tcp", ""),
     "sub2api": ("使用 Sub2API", "打开 Sub2API 控制台，管理账号与 API 服务。", "应用", "http", "/"),
     "chromium-web": ("Chromium · 远程浏览器", "在 Mac 浏览器中操作远端 Ubuntu 的 Chromium，使用原有账号登录。", "应用", "https", "/"),
+    "wechat-selkies": ("微信远程桌面", "打开 Ubuntu 上的微信远程桌面，登录后可用微信扫码。", "应用", "https", "/"),
     "streamdesk-srs-api": ("StreamDesk V2 · SRS API", "主后端使用的独立 SRS 管理接口，需管理鉴权，不是前端控制台。", "应用", "http", "/api/v1/versions"),
     "streamdesk-srs-hls": ("StreamDesk V2 · HLS 源站", "主后端授权代理使用的内网 HLS 源站；普通观看应从 StreamDesk 页面进入。", "应用", "http", "/"),
     "streamdesk-srs-rtmp": ("StreamDesk V2 · SRS RTMP", "OBS 使用的 RTMP TCP 地址，通过 P2P 到远端 Ubuntu 的 SRS；推流地址和密钥从 StreamDesk 获取。", "应用", "tcp", ""),
