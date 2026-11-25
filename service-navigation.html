@@ -968,12 +968,13 @@ function mappingRoute(s){
  box.setAttribute('aria-label',s.remote?remoteLabel+' '+s.target+' 经 P2P 转发到 '+localName()+' '+s.listen:'本机直接访问 '+s.listen);box.append(line);return box;
 }
 function loginHelp(card,s){
- const name={'chromium-web':'Chromium','rustfs-console':'RustFS'}[s.serviceId];
+ const wechat=s.serviceId==='wechat-selkies';
+ const name={'chromium-web':'Chromium','rustfs-console':'RustFS','wechat-selkies':'微信远程桌面'}[s.serviceId];
  if(!name||!s.login)return;
  const box=el('div','login-help');box.append(el('strong','login-heading',name+' 登录信息'));
  for(const [label,key] of [['账号','username'],['密码','password']]){
   const row=el('div','login-row'),button=el('button','copy','复制'+label);button.type='button';button.setAttribute('aria-label','复制 '+name+' '+label);button.onclick=()=>copy(s.login[key],label);
-  row.append(el('span','',label),el('code','',s.login[key]),button);box.append(row);
+  row.append(el('span','',label),el('code','',wechat&&key==='password'?'••••••••':s.login[key]),button);box.append(row);
  }
  card.append(box);
 }
@@ -993,7 +994,7 @@ function serviceCard(s){
  const meta=el('p','service-meta');meta.append(document.createTextNode((s.remote?(s.enabled?(s.autoStart?'已启用 · 随节点启动':'已启用 · 手动启动'):'已停用'):'本机直接访问')+(pending?' · 远端配置待核对':'')+' · 服务 ID：'),el('code','',s.serviceId||s.id));extra.append(meta);
  if(s.peerNodeId){const peer=el('p','service-meta');peer.append(document.createTextNode('节点 ID：'),el('code','',s.peerNodeId));extra.append(peer)}
  if(s.targetSource==='user-confirmed')extra.append(el('p','service-meta','目标由设备所有者确认，已核对授权服务目录。'));
- loginHelp(extra,s);tokenHelp(extra,s);card.append(extra);return card;
+ loginHelp(s.serviceId==='wechat-selkies'?card:extra,s);tokenHelp(extra,s);card.append(extra);return card;
 }
 function serviceGroup(g,services,expanded,idPrefix){
  const section=el('section','service-group'+(g.category==='节点管理'?' node-group':''));section.dataset.category=g.category;

@@ -444,6 +444,40 @@ def _read_remote_secret(config, script, label):
     return {"username": value["username"], "password": value["password"]}
 
 
+def read_wechat_login(config):
+    script = '''import json, os, stat, subprocess
+from pathlib import Path
+
+with os.fdopen(os.open(Path.home() / "app/docker-deployments/wechat-selkies/.env",
+                       os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), encoding="utf-8") as source:
+    metadata = os.fstat(source.fileno())
+    if not stat.S_ISREG(metadata.st_mode) or stat.S_IMODE(metadata.st_mode) != 0o600 or metadata.st_uid != os.getuid():
+        raise SystemExit(1)
+    lines = source.read().splitlines()
+container, = json.loads(subprocess.check_output(["docker", "inspect", "wechat-selkies"], timeout=8))
+if not container["State"]["Running"] or container["Config"]["Labels"].get("com.docker.compose.project") != "wechat-selkies":
+    raise SystemExit(1)
+env = dict(item.split("=", 1) for item in container["Config"]["Env"])
+username, password = env.get("CUSTOM_USER"), env.get("PASSWORD")
+if username != "wechat" or not password or not any(
+    line.strip() in ("PASSWORD=" + password, 'PASSWORD="' + password + '"', "PASSWORD='" + password + "'")
+    for line in lines
+):
+    raise SystemExit(1)
+print(json.dumps({"username": username, "password": password}))
+'''
+    command = navigation_platform.ssh_command(config, script)
+    command[1:1] = ["-o", "StrictHostKeyChecking=yes"]
+    try:
+        response = navigation_platform.process(command, timeout=20)
+        value = json.loads(response.stdout) if response.returncode == 0 else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        value = None
+    if not isinstance(value, dict) or value.get("username") != "wechat" or not isinstance(value.get("password"), str) or not value["password"]:
+        raise NavigationError("无法核对微信登录信息：请检查可信 SSH、运行中的容器和部署目录下的私有 .env。")
+    return {"username": value["username"], "password": value["password"]}
+
+
 def atomic_write(path, text, private=False):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -466,7 +500,7 @@ def atomic_write(path, text, private=False):
             os.unlink(temporary)
 
 
-def write_private_navigation(config, html, data, *, force=False):
+def write_private_navigation(config, html, data, *, local, force=False):
     private_root = Path(config["page"]).expanduser().parent
     markers = {
         "chromium": private_root / "show-chromium-login",
@@ -475,6 +509,8 @@ def write_private_navigation(config, html, data, *, force=False):
     }
     credentials_enabled = config["platform"] == "macos" and config.get("remote") is not None
     active_markers = markers if credentials_enabled else {}
+    if config.get("remote") is not None:
+        active_markers["wechat"] = private_root / "show-wechat-login"
     if not force and not any(path.is_file() for path in active_markers.values()):
         return False
     try:
@@ -485,6 +521,17 @@ def write_private_navigation(config, html, data, *, force=False):
         raise NavigationError("Private navigation must remain outside the repository")
     private = copy.deepcopy(data)
     by_id = {service.get("serviceId"): service for service in private["services"]}
+    if active_markers.get("wechat", Path()).is_file():
+        candidates = [
+            service for service in private["services"]
+            if service.get("serviceId") == "wechat-selkies" and service.get("remoteConfigVerified")
+            and service.get("targetVerified") and service.get("enabled")
+            and service.get("target") == "127.0.0.1:33001" and service.get("protocol") == "https"
+        ]
+        if candidates and "wechat-selkies" in read_authorized_catalog(local, candidates[0]["peerNodeId"]):
+            login = read_wechat_login(config)
+            for service in candidates:
+                service["login"] = login
     if active_markers.get("chromium", Path()).is_file() and "chromium-web" in by_id:
         script = '''from pathlib import Path
 import json
@@ -558,12 +605,12 @@ def generate(config, *, output=None, node_json=None, node_cli=None, template=DEF
     private_path = Path(config["page"]).expanduser()
     same_path = output_path.resolve(strict=False) == private_path.resolve(strict=False)
     if same_path:
-        write_private_navigation(config, rendered, data, force=True)
+        write_private_navigation(config, rendered, data, local=local, force=True)
         print(f"Updated private navigation {output_path}: {len(services)} entries; private permissions applied")
     else:
         atomic_write(output_path, rendered)
         print(f"Updated {output_path}: {len(services)} entries; no credentials included")
-        if write_private_navigation(config, rendered, data):
+        if write_private_navigation(config, rendered, data, local=local):
             print("Updated private local navigation; private permissions applied")
     return data
 

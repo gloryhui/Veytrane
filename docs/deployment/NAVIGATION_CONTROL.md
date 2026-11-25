@@ -189,6 +189,8 @@ python3 scripts/update-service-navigation.py --ssh-host ubuntu
 
 启用 Mac 私有登录标记后，Chromium、RustFS 登录信息和当前 DSH token 只写入私有页。POSIX 权限为 `0600`，Windows 使用当前用户 ACL；仓库模板不带真实凭据。
 
+在私有导航页同目录创建空标记 `show-wechat-login` 并运行单次同步，可在「微信远程桌面」卡片复制网页登录账号和密码。同步器仅在可信 SSH 核对目标且本机节点获授权时读取已部署的网页登录凭据。密码在卡片上默认遮挡，不加入登录链接。移除标记后重新同步可移除卡片里的凭据。
+
 ## 管理操作
 
 三个平台从 `http://127.0.0.1:3001/` 使用管理功能。HTML 和 API 都由 Agent 的 Rust 宿主直接提供，HTTP 只监听本机回环。

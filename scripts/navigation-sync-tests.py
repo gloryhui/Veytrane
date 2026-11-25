@@ -201,6 +201,50 @@ class NavigationSyncTests(unittest.TestCase):
         self.assertIn("private-user", private_text)
         self.assertEqual(stat.S_IMODE(Path(config["page"]).stat().st_mode), 0o600)
 
+    def test_wechat_login_requires_opt_in_and_authorized_verified_mapping(self):
+        config = self.fixture(
+            "windows", [self.forward("rule-wechat", "wechat-selkies", UBUNTU, "127.0.0.1:33001")],
+        )
+        config["remote"] = {"name": "Ubuntu", "node_id": UBUNTU}
+        page = Path(config["page"])
+        page.parent.mkdir()
+        public = self.root / "public.html"
+        remote_services = {
+            "wechat-selkies": {"id": "wechat-selkies", "target": "127.0.0.1:33001", "enabled": True},
+        }
+        password = "-".join(("sample", "wechat", "fixture"))
+        with mock.patch.object(NAVIGATION, "remote_status_and_services",
+                               return_value=(UBUNTU, remote_services)), \
+                mock.patch.object(NAVIGATION, "read_authorized_catalog", return_value={}) as catalog, \
+                mock.patch.object(NAVIGATION, "read_wechat_login",
+                                  return_value={"username": "wechat", "password": password}) as login:
+            NAVIGATION.generate(config, template=self.template)
+            catalog.assert_not_called()
+            login.assert_not_called()
+            (page.parent / "show-wechat-login").touch()
+            NAVIGATION.generate(config, template=self.template)
+            catalog.assert_called_once()
+            login.assert_not_called()
+            catalog.return_value = {"wechat-selkies": "WeChat desktop"}
+            remote_services["wechat-selkies"]["target"] = "127.0.0.1:33002"
+            NAVIGATION.generate(config, template=self.template)
+            login.assert_not_called()
+            remote_services["wechat-selkies"]["target"] = "127.0.0.1:33001"
+            data = NAVIGATION.generate(config, output=public, template=self.template)
+            login.assert_called_once_with(config)
+            self.assertNotIn("login", data["services"][0])
+            self.assertNotIn(password, public.read_text(encoding="utf-8"))
+            self.assertIn(password, page.read_text(encoding="utf-8"))
+
+    def test_wechat_login_errors_do_not_expose_ssh_output(self):
+        config = {"remote": {"python": "python3", "ssh_host": "ubuntu"}}
+        with mock.patch.object(NAVIGATION.navigation_platform, "process") as process:
+            process.return_value = mock.Mock(returncode=1, stdout="private-output", stderr="private-error")
+            with self.assertRaises(NAVIGATION.NavigationError) as caught:
+                NAVIGATION.read_wechat_login(config)
+            self.assertNotIn("private-", str(caught.exception))
+            self.assertIn("StrictHostKeyChecking=yes", process.call_args.args[0])
+
     def test_private_acl_is_applied_to_empty_temporary_file_before_content(self):
         observed = []
 
