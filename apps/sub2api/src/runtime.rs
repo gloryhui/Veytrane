@@ -609,7 +609,24 @@ mod tests {
             .unwrap()
             .session()
             .unwrap();
-        session.tunnel_rules.clear(); // No local listeners or existing Mac configuration.
+        session.tunnel_rules.clear(); // No local listeners or existing client configuration.
+        // A separate test environment blocks direct UDP while permitting the relay.
+        let required_relay = std::env::var_os("SUB2API_LIVE_REQUIRE_RELAY").map(|_| {
+            use crate::net::NetworkFamilies;
+            let relay: std::net::SocketAddr = profile
+                .relay_server
+                .as_deref()
+                .expect("fixed relay required")
+                .parse()
+                .expect("live relay must be a numeric endpoint");
+            session.network.families = if relay.is_ipv4() {
+                NetworkFamilies::Ipv4Only
+            } else {
+                NetworkFamilies::Ipv6Only
+            };
+            session.network.stun_servers.clear();
+            relay
+        });
         let (control, mut events) = runtime::spawn(identity, session).unwrap();
         let drain = tokio::spawn(async move { while events.recv().await.is_some() {} });
         let mut updates = control.connection_updates(peer).await.unwrap();
@@ -625,6 +642,13 @@ mod tests {
                 }
             }
         }).await.unwrap();
+        if let Some(relay) = required_relay {
+            assert_eq!(
+                connection.remote_address(),
+                relay,
+                "acceptance must use relay"
+            );
+        }
         let entries = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let entries = services::list(&connection).await.unwrap();
