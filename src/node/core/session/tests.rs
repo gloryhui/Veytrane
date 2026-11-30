@@ -30,7 +30,7 @@ fn spawn(
             .service_ids
             .insert(rule.id.clone(), service_id(rule.target));
     }
-    super::spawn(identity, config)
+    super::spawn_for_test(identity, config)
 }
 async fn service_stream(connection: &quinn::Connection) -> (quinn::SendStream, quinn::RecvStream) {
     let stream = crate::node::core::dispatch::open_bi(
@@ -48,6 +48,8 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
 use super::*;
+#[path = "peer_recovery_tests.rs"]
+mod peer_recovery;
 use crate::discovery::signal::{
     SignalServerConfig, run_signal_server_on_borrowed, run_signal_server_on_with,
 };
@@ -132,6 +134,46 @@ async fn ipv6_desktop_responder_authenticates_password_without_any_punch_respons
     )
     .await
     .unwrap();
+    let fresh_offer = signaling
+        .resolve_peer(desktop.node_id(), Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_ne!(offer.token, fresh_offer.token);
+    time::timeout(Duration::from_secs(2), async {
+        while deferred_offer_token(&handle, client.node_id()).await != Some(fresh_offer.token) {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("fresh pairing should wait for the pending authorization");
+    connection.close(3u32.into(), b"old authorization exchange ended");
+    wait_failed(&mut events).await;
+    assert!(inspect(&handle).await.is_empty());
+    time::timeout(Duration::from_secs(5), async {
+        while let Some(event) = events.recv().await {
+            if matches!(event, SessionEvent::PeerState { peer, state: PeerLifecycle::Authenticating, .. } if peer == client.node_id()) {
+                return;
+            }
+        }
+        panic!("desktop stopped before processing the fresh pairing");
+    })
+    .await
+    .expect("the deferred pairing must survive the old authorization failure");
+    let connection = crate::net::race::authenticated_race(
+        fresh_offer
+            .candidates
+            .iter()
+            .filter(|c| c.addr.is_ipv6())
+            .map(|c| (endpoint.clone(), c.addr))
+            .collect(),
+        &client,
+        desktop.node_id(),
+    )
+    .await
+    .unwrap();
+    let capabilities = crate::node::core::wire::negotiate(&connection, true, capabilities)
+        .await
+        .unwrap();
     let authorization = AuthContext::default()
         .authorize_session(
             &connection,
@@ -213,10 +255,15 @@ async fn ipv6_quic_completes_when_peer_never_answers_punch_probes() {
     .unwrap();
     let (_tx, incoming) = mpsc::channel(1);
     let started = time::Instant::now();
-    let connection = time::timeout(
+    let (_, connection) = time::timeout(
         Duration::from_secs(3),
         race_peer_paths(
-            vec![(network.paths[0].clone(), vec![address])],
+            1,
+            vec![AttemptPath {
+                route: 1,
+                path: network.paths[0].clone(),
+                candidates: vec![address],
+            }],
             PunchToken::random(),
             peer,
             1,
@@ -562,20 +609,21 @@ async fn relay_authenticated_late_generation_is_closed_by_the_actual_publication
     let _ = server.await;
 }
 
+async fn deferred_offer_token(handle: &NodeSessionHandle, peer: NodeId) -> Option<PunchToken> {
+    let (tx, rx) = oneshot::channel();
+    handle
+        .commands
+        .send(SessionCommand::InspectDeferred(peer, tx))
+        .await
+        .unwrap();
+    time::timeout(Duration::from_secs(2), rx)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
 #[tokio::test]
 async fn relay_pairing_before_close_keeps_live_winner_then_reconnects_on_fresh_tls() {
-    async fn deferred(handle: &NodeSessionHandle, peer: NodeId) -> Option<PunchToken> {
-        let (tx, rx) = oneshot::channel();
-        handle
-            .commands
-            .send(SessionCommand::InspectDeferred(peer, tx))
-            .await
-            .unwrap();
-        time::timeout(Duration::from_secs(2), rx)
-            .await
-            .unwrap()
-            .unwrap()
-    }
     async fn with_route(
         events: &mut mpsc::Receiver<SessionEvent>,
         peer: NodeId,
@@ -644,8 +692,8 @@ async fn relay_pairing_before_close_keeps_live_winner_then_reconnects_on_fresh_t
     time::timeout(Duration::from_secs(3), async {
         loop {
             if let (Some(a), Some(b)) = (
-                deferred(&ha, b.node_id()).await,
-                deferred(&hb, a.node_id()).await,
+                deferred_offer_token(&ha, b.node_id()).await,
+                deferred_offer_token(&hb, a.node_id()).await,
             ) && a == b
             {
                 break;
@@ -1034,6 +1082,7 @@ async fn reconnect_watch_only_accepts_matching_probe_and_expires_without_reconne
         peer,
         VecDeque::from([ReconnectProbe {
             generation: 7,
+            network: 1,
             candidates: Vec::new(),
             token,
             receivers: vec![punch.register_peer_probe(&token, peer, 7).unwrap()],
@@ -1080,6 +1129,7 @@ async fn reconnect_watch_only_accepts_matching_probe_and_expires_without_reconne
         peer,
         VecDeque::from([ReconnectProbe {
             generation: 8,
+            network: 1,
             candidates: Vec::new(),
             token,
             receivers: vec![receiver],
@@ -1157,6 +1207,7 @@ async fn incremental_preview_confirm_and_cancel_run_through_authenticated_sessio
         .unwrap()
     }
     let request = ha
+        .file_commands()
         .preview_directory(b.node_id(), root.join("目录"))
         .unwrap();
     let preview = ready(&mut ea, &request).await;
@@ -1164,12 +1215,17 @@ async fn incremental_preview_confirm_and_cancel_run_through_authenticated_sessio
     assert_eq!(preview.unchanged, 1);
     assert!(a_service.snapshot().await.unwrap().is_empty());
     assert!(b_service.snapshot().await.unwrap().is_empty());
-    ha.cancel_directory_preview(preview.id).unwrap();
+    ha.file_commands()
+        .cancel_directory_preview(preview.id)
+        .unwrap();
     let request = ha
+        .file_commands()
         .preview_directory(b.node_id(), root.join("目录"))
         .unwrap();
     let preview = ready(&mut ea, &request).await;
-    ha.confirm_directory(b.node_id(), preview.id).unwrap();
+    ha.file_commands()
+        .confirm_directory(b.node_id(), preview.id)
+        .unwrap();
     time::timeout(Duration::from_secs(10), async {
         loop {
             let records = a_service.snapshot().await.unwrap();
@@ -1221,15 +1277,21 @@ async fn unauthorized_file_directory_resume_and_speed_commands_cannot_start_busi
     let peer = Identity::generate().node_id();
     let source = root.join("source.txt");
     std::fs::write(&source, b"sensitive").unwrap();
-    handle.send_file(peer, source).unwrap();
-    handle.send_directory(peer, root.join("receive")).unwrap();
+    handle.file_commands().send_file(peer, source).unwrap();
     handle
+        .file_commands()
+        .send_directory(peer, root.join("receive"))
+        .unwrap();
+    handle
+        .file_commands()
         .preview_directory(peer, root.join("receive"))
         .unwrap();
     handle
+        .file_commands()
         .confirm_directory(peer, crate::node::core::task_model::TaskId::generate())
         .unwrap();
     handle
+        .file_commands()
         .resume_task(peer, crate::node::core::task_model::TaskId::generate())
         .unwrap();
     handle
@@ -1500,6 +1562,10 @@ async fn directional_business_fixture(relay_enabled: bool) {
     let (sb, _) = TaskStore::open(&root.join("b-state/tasks.json")).unwrap();
     let service_a = TransferService::new(sa, root.join("a-receive"));
     let service_b = TransferService::new(sb, root.join("b-receive"));
+    let (activity_a, changed_a, frame_budget_a) = service_a.shared_parts();
+    let (activity_b, changed_b, frame_budget_b) = service_b.shared_parts();
+    let speed_a = SpeedService::new(activity_a, changed_a, frame_budget_a);
+    let speed_b = SpeedService::new(activity_b, changed_b, frame_budget_b);
     let a = Identity::generate();
     let b = Identity::generate();
     let pa = SecretPassword::new("Local9A".into()).unwrap();
@@ -1545,8 +1611,8 @@ async fn directional_business_fixture(relay_enabled: bool) {
             config.network.advertise = vec![blackhole.local_addr().unwrap()];
         }
     }
-    let (ha, mut ea) = spawn(a.clone(), ca).unwrap();
-    let (hb, mut eb) = spawn(b.clone(), cb).unwrap();
+    let (ha, mut ea) = super::test_support::spawn(a.clone(), ca, Some(speed_a.clone())).unwrap();
+    let (hb, mut eb) = super::test_support::spawn(b.clone(), cb, Some(speed_b.clone())).unwrap();
     let short_a = time::timeout(Duration::from_secs(5), async {
         loop {
             if let Some(SessionEvent::ShortIdRegistered(id)) = ea.recv().await {
@@ -1623,12 +1689,15 @@ async fn directional_business_fixture(relay_enabled: bool) {
     );
     let source_b = root.join("reverse.bin");
     std::fs::write(&source_b, b"reverse").unwrap();
-    hb.send_paths(
-        a.node_id(),
-        vec![source_b.clone(), root.join("must-not-be-read")],
-    )
-    .unwrap();
-    hb.send_file(a.node_id(), source_b.clone()).unwrap();
+    hb.file_commands()
+        .send_paths(
+            a.node_id(),
+            vec![source_b.clone(), root.join("must-not-be-read")],
+        )
+        .unwrap();
+    hb.file_commands()
+        .send_file(a.node_id(), source_b.clone())
+        .unwrap();
     hb.start_speed(
         a.node_id(),
         crate::node::core::config::SpeedtestDirection::Upload,
@@ -1669,7 +1738,7 @@ async fn directional_business_fixture(relay_enabled: bool) {
     let source_a = root.join("forward.bin");
     std::fs::write(&source_a, b"forward").unwrap();
     let (cleanup_reached, cleanup_release) = service_a.gate_test_send_cleanup();
-    ha.send_file(b.node_id(), source_a).unwrap();
+    ha.file_commands().send_file(b.node_id(), source_a).unwrap();
     time::timeout(Duration::from_secs(10), async {
         while !service_a
             .snapshot()
@@ -1695,8 +1764,8 @@ async fn directional_business_fixture(relay_enabled: bool) {
         .unwrap();
     assert!(!service_a.test_speed_idle(b.node_id()));
     assert!(
-        service_a
-            .start_speed(
+        speed_a
+            .start(
                 b.node_id(),
                 crate::node::core::protocol::SpeedDirection::Upload,
                 30
@@ -1710,8 +1779,8 @@ async fn directional_business_fixture(relay_enabled: bool) {
     time::timeout(Duration::from_secs(5), async {
         while !(service_a.test_speed_idle(b.node_id())
             && service_b.test_speed_idle(a.node_id())
-            && service_a.set_test_speed_duration(b.node_id(), Duration::from_millis(100))
-            && service_b.set_test_speed_duration(a.node_id(), Duration::from_millis(100)))
+            && speed_a.set_test_duration(b.node_id(), Duration::from_millis(100))
+            && speed_b.set_test_duration(a.node_id(), Duration::from_millis(100)))
         {
             time::sleep(Duration::from_millis(10)).await;
         }
@@ -2111,9 +2180,11 @@ async fn auto_resume_real_sessions_restore_same_task_over_fresh_authenticated_tr
         let (_release, wait) = oneshot::channel();
         *sb.checkpoint_gate.lock().unwrap() = Some((reached, wait));
         if directory {
-            ha.send_directory(b.node_id(), source_dir).unwrap();
+            ha.file_commands()
+                .send_directory(b.node_id(), source_dir)
+                .unwrap();
         } else {
-            ha.send_file(b.node_id(), source).unwrap();
+            ha.file_commands().send_file(b.node_id(), source).unwrap();
         }
         time::timeout(Duration::from_secs(10), gate)
             .await
@@ -2224,6 +2295,7 @@ async fn start_local_server_with(config: SignalServerConfig) -> (SocketAddr, Joi
 
 fn local_config(signal_server: SocketAddr) -> NodeSessionConfig {
     NodeSessionConfig {
+        enable_speed: true,
         signal_server: signal_server.to_string(),
         signal_tls: None,
         remote_auth: Some(test_verifier()),
@@ -2441,8 +2513,10 @@ async fn simultaneous_connect_requests_converge_to_one_authenticated_peer() {
     let (signal_server, mut server) = start_local_server().await;
     let identity_a = Identity::generate();
     let identity_b = Identity::generate();
-    let (handle_a, mut events_a) = spawn(identity_a.clone(), local_config(signal_server)).unwrap();
-    let (handle_b, mut events_b) = spawn(identity_b.clone(), local_config(signal_server)).unwrap();
+    let mut config = local_config(signal_server);
+    config.enable_speed = false;
+    let (handle_a, mut events_a) = spawn(identity_a.clone(), config.clone()).unwrap();
+    let (handle_b, mut events_b) = spawn(identity_b.clone(), config).unwrap();
     wait_signal_online(&mut events_a).await;
     wait_signal_online(&mut events_b).await;
 
@@ -2612,7 +2686,14 @@ async fn late_probe_registration_receives_reply_at_validated_actual_source() {
     time::timeout(Duration::from_secs(2), async {
         let candidates = [remote_addr];
         let (source, ()) = tokio::join!(
-            punch_candidates(&socket, &mut probes, &candidates, &token),
+            punch_candidates(
+                &socket,
+                &mut probes,
+                &candidates,
+                &token,
+                PEER_PUNCH_CONFIG,
+                None
+            ),
             exchange
         );
         assert_eq!(source.unwrap(), remote_addr);
@@ -3146,17 +3227,18 @@ async fn native_drop_batch_command_sends_mixed_selection_to_the_bound_peer() {
     let directory = root.join("目录");
     std::fs::create_dir_all(directory.join("空目录")).unwrap();
     std::fs::write(directory.join("子.bin"), b"directory child").unwrap();
-    ha.send_paths(
-        ib.node_id(),
-        vec![
-            source.clone(),
-            source,
-            directory.join("子.bin"),
-            directory.join("空目录"),
-            directory,
-        ],
-    )
-    .unwrap();
+    ha.file_commands()
+        .send_paths(
+            ib.node_id(),
+            vec![
+                source.clone(),
+                source,
+                directory.join("子.bin"),
+                directory.join("空目录"),
+                directory,
+            ],
+        )
+        .unwrap();
     time::timeout(Duration::from_secs(10), async {
         let mut changed = a.subscribe();
         loop {
@@ -3235,7 +3317,7 @@ async fn session_command_sends_to_passive_peer_using_owned_transfer_service() {
     let bytes = vec![55; 1024 * 1024];
     let source = root.join("selected.bin");
     std::fs::write(&source, &bytes).unwrap();
-    ha.send_file(ib.node_id(), source).unwrap();
+    ha.file_commands().send_file(ib.node_id(), source).unwrap();
     time::timeout(Duration::from_secs(10), async {
         let mut changed = a.subscribe();
         loop {
@@ -3266,8 +3348,10 @@ async fn explicit_mapping_refresh_preserves_unchanged_authenticated_connection()
     let (addr, server) = start_local_server().await;
     let ia = Identity::generate();
     let ib = Identity::generate();
-    let (a, mut ea) = spawn(ia.clone(), local_config(addr)).unwrap();
-    let (b, mut eb) = spawn(ib.clone(), local_config(addr)).unwrap();
+    let mut config = local_config(addr);
+    config.enable_speed = false;
+    let (a, mut ea) = spawn(ia.clone(), config.clone()).unwrap();
+    let (b, mut eb) = spawn(ib.clone(), config).unwrap();
     wait_signal_online(&mut ea).await;
     wait_signal_online(&mut eb).await;
     a.connect_peer(ib.node_id()).unwrap();
@@ -3786,9 +3870,20 @@ async fn restart_auto_start_uses_fresh_identity_bound_trust_and_revoke_closes_ru
         target.local_addr().unwrap(),
         vec![a.node_id().to_hex()],
     )];
+    let reserve_a = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let reserve_b = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    for (config, reserve) in [(&mut ca, &reserve_a), (&mut cb, &reserve_b)] {
+        let address = reserve.local_addr().unwrap();
+        config.network.families = crate::net::NetworkFamilies::Ipv4Only;
+        config.network.local_port = address.port();
+        config.network.advertise_only = true;
+        config.network.advertise = vec![address];
+    }
     // Spawn the persisted owner first, then boot the passwordless auto-start client.
+    drop(reserve_b);
     let (hb, mut eb) = spawn(b.clone(), cb).unwrap();
     wait_signal_online(&mut eb).await;
+    drop(reserve_a);
     let (ha, mut ea) = spawn(a.clone(), ca).unwrap();
     wait_specific_tunnel_state(&mut ea, &rule.id, TunnelRuntimeState::Running).await;
     let only_trust = AuthorizationGrant {
@@ -3841,6 +3936,7 @@ async fn restart_auto_start_uses_fresh_identity_bound_trust_and_revoke_closes_ru
         .is_empty()
     );
     // Explicit password reconnect restores the listener; removed trust never follows it.
+    wait_failed(&mut ea).await;
     ha.connect_peer_with_password(b.node_id(), test_password())
         .unwrap();
     wait_specific_tunnel_state(&mut ea, &rule.id, TunnelRuntimeState::Running).await;
@@ -3925,8 +4021,11 @@ async fn revoking_trust_interrupts_both_file_directions_until_fresh_authenticati
     let bytes = vec![0x5a; 1024 * 1024];
     std::fs::write(root.join("trusted.bin"), &bytes).unwrap();
     std::fs::write(root.join("password.bin"), &bytes).unwrap();
-    ha.send_file(b.node_id(), root.join("trusted.bin")).unwrap();
-    hb.send_file(a.node_id(), root.join("password.bin"))
+    ha.file_commands()
+        .send_file(b.node_id(), root.join("trusted.bin"))
+        .unwrap();
+    hb.file_commands()
+        .send_file(a.node_id(), root.join("password.bin"))
         .unwrap();
     time::timeout(Duration::from_secs(10), async {
         a_wait.await.unwrap();
@@ -3991,7 +4090,8 @@ async fn revoking_trust_interrupts_both_file_directions_until_fresh_authenticati
         .into_iter()
         .find(|task| task.direction() == crate::node::core::task_model::TaskDirection::Send)
         .unwrap();
-    hb.resume_task(a.node_id(), resume.task_id().clone())
+    hb.file_commands()
+        .resume_task(a.node_id(), resume.task_id().clone())
         .unwrap();
     time::timeout(Duration::from_secs(10), async {
         loop {
@@ -4080,7 +4180,7 @@ async fn refreshing_udp_candidates_reregisters_signal_and_restores_existing_tunn
     let (ha, mut ea) = spawn(a.clone(), ca).unwrap();
     wait_specific_tunnel_state(&mut ea, &rule.id, TunnelRuntimeState::Running).await;
     let (generation, old) = inspect(&ha).await[&b.node_id()].clone();
-    let old_local = old.local_ip();
+    let before_refresh = ha.snapshot().unwrap();
     ha.commands
         .send(SessionCommand::RefreshNetwork("test network change"))
         .await
@@ -4088,9 +4188,15 @@ async fn refreshing_udp_candidates_reregisters_signal_and_restores_existing_tunn
     wait_signal_online(&mut ea).await;
     wait_specific_tunnel_state(&mut ea, &rule.id, TunnelRuntimeState::Running).await;
     let (new_generation, fresh) = inspect(&ha).await[&b.node_id()].clone();
+    let after_refresh = ha.snapshot().unwrap();
     assert!(new_generation > generation);
     assert_ne!(old.stable_id(), fresh.stable_id());
-    assert_eq!(old_local, fresh.local_ip());
+    assert_eq!(after_refresh.node_id, before_refresh.node_id);
+    assert!(after_refresh.sequence > before_refresh.sequence);
+    assert_eq!(
+        after_refresh.configuration_revision,
+        before_refresh.configuration_revision
+    );
     assert!(old.close_reason().is_some());
     let mut local = tokio::net::TcpStream::connect(rule.listen).await.unwrap();
     local.write_all(b"refreshed").await.unwrap();

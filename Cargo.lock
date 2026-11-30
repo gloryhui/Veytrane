@@ -3092,13 +3092,16 @@ version = "0.1.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "96547c2556ec9d12fb1578c4eaf448b04993e7fb79cbaad930a656880a6bdfa0"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "futures-channel",
  "futures-util",
  "http",
  "http-body",
  "hyper",
+ "ipnet",
  "libc",
+ "percent-encoding",
  "pin-project-lite",
  "socket2",
  "tokio",
@@ -4410,19 +4413,14 @@ dependencies = [
 name = "p2p_file"
 version = "0.1.0"
 dependencies = [
- "argon2",
  "axum",
  "blake3",
- "cap-fs-ext",
- "cap-std",
  "clap",
  "dirs 5.0.1",
  "ed25519-dalek",
  "embed-resource",
- "getrandom 0.4.3",
  "gpui",
  "hex",
- "hmac",
  "if-addrs",
  "ksni",
  "mdns-sd",
@@ -4432,22 +4430,27 @@ dependencies = [
  "rand 0.10.3",
  "raw-window-handle",
  "rcgen",
+ "reqwest",
  "rusqlite",
- "rustix 1.1.5",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "socket2",
  "thiserror 2.0.20",
  "tokio",
- "tokio-rustls",
  "tower",
  "tracing",
  "tracing-subscriber",
  "tray-icon",
- "unicode-normalization",
- "unicode-segmentation",
- "webpki-roots",
+ "veytrane-desktop-ui",
+ "veytrane-files",
+ "veytrane-http-auth",
+ "veytrane-management",
+ "veytrane-node",
+ "veytrane-speed",
+ "veytrane-tcp",
+ "veytrane-transport",
+ "veytrane-web-management",
  "windows-sys 0.59.0",
  "x11rb",
  "zeroize",
@@ -5228,6 +5231,35 @@ name = "regex-syntax"
 version = "0.8.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
+
+[[package]]
+name = "reqwest"
+version = "0.13.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
+dependencies = [
+ "base64 0.23.1",
+ "bytes",
+ "futures-core",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "js-sys",
+ "log",
+ "percent-encoding",
+ "pin-project-lite",
+ "sync_wrapper",
+ "tokio",
+ "tower",
+ "tower-http",
+ "tower-service",
+ "url",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
 
 [[package]]
 name = "resvg"
@@ -6677,6 +6709,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "tower-http"
+version = "0.6.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4cfcf7e2740e6fc6d4d688b4ef00650406bb94adf4731e43c096c3a19fe40840"
+dependencies = [
+ "bitflags 2.13.2",
+ "bytes",
+ "futures-util",
+ "http",
+ "http-body",
+ "pin-project-lite",
+ "tower",
+ "tower-layer",
+ "tower-service",
+ "url",
+]
+
+[[package]]
 name = "tower-layer"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7048,6 +7098,162 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "veytrane-desktop-ui"
+version = "0.1.0"
+dependencies = [
+ "gpui",
+ "unicode-segmentation",
+]
+
+[[package]]
+name = "veytrane-files"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "cap-fs-ext",
+ "cap-std",
+ "clap",
+ "gpui",
+ "hex",
+ "postcard",
+ "quinn",
+ "rand 0.10.3",
+ "rustix 1.1.5",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+ "unicode-normalization",
+ "veytrane-desktop-ui",
+ "veytrane-management",
+ "veytrane-node",
+ "veytrane-speed",
+ "veytrane-transport",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "veytrane-http-auth"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "hex",
+ "rand 0.10.3",
+ "serde_json",
+ "tracing",
+ "veytrane-transport",
+]
+
+[[package]]
+name = "veytrane-management"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "dirs 5.0.1",
+ "rand 0.10.3",
+ "rustix 1.1.5",
+ "serde",
+ "serde_json",
+ "tokio",
+ "veytrane-transport",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "veytrane-node"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "getrandom 0.4.3",
+ "hex",
+ "hmac",
+ "postcard",
+ "quinn",
+ "rand 0.10.3",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.20",
+ "tokio",
+ "veytrane-transport",
+ "zeroize",
+]
+
+[[package]]
+name = "veytrane-speed"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "quinn",
+ "rand 0.10.3",
+ "serde",
+ "tokio",
+ "tracing",
+ "veytrane-node",
+ "veytrane-transport",
+]
+
+[[package]]
+name = "veytrane-tcp"
+version = "0.1.0"
+dependencies = [
+ "quinn",
+ "rand 0.10.3",
+ "serde",
+ "tokio",
+ "tracing",
+ "veytrane-node",
+ "veytrane-transport",
+]
+
+[[package]]
+name = "veytrane-transport"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ed25519-dalek",
+ "hex",
+ "postcard",
+ "quinn",
+ "rand 0.10.3",
+ "rcgen",
+ "rustix 1.1.5",
+ "serde",
+ "serde_json",
+ "socket2",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "webpki-roots",
+ "windows-sys 0.59.0",
+ "zeroize",
+]
+
+[[package]]
+name = "veytrane-web-management"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "dirs 5.0.1",
+ "hex",
+ "rand 0.10.3",
+ "rustix 1.1.5",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tokio-rustls",
+ "tower",
+ "tracing",
+ "veytrane-files",
+ "veytrane-http-auth",
+ "veytrane-management",
+ "veytrane-transport",
+ "zeroize",
+]
 
 [[package]]
 name = "vswhom"

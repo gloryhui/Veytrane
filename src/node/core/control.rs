@@ -1,7 +1,6 @@
 //! In-process node control. Commands and snapshots contain no GUI or QUIC handles.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -9,14 +8,15 @@ use tokio::sync::{broadcast, mpsc};
 
 use crate::error::{Error, Result};
 use crate::identity::{Identity, NodeId};
+#[cfg(feature = "agent-files")]
 pub use crate::node::core::drop_send::Admission as PathAdmission;
-use crate::node::core::remote_auth::SecretPassword;
-pub use crate::node::core::session::{SessionEvent, change_trusted_device};
-use crate::node::core::task_model::TaskId;
+pub use crate::node::core::session::SessionEvent;
+#[cfg(test)]
+pub use crate::node::core::session::change_trusted_device;
 
-pub use crate::node::core::session::{
-    NodeSessionConfig, NodeSessionHandle as NodeControl, TrustedDeviceChange,
-};
+#[cfg(test)]
+pub use crate::node::core::session::TrustedDeviceChange;
+pub use crate::node::core::session::{NodeSessionConfig, NodeSessionHandle as NodeControl};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct TransportSnapshot {
@@ -61,6 +61,8 @@ pub struct PeerSnapshot {
     pub outbound_password: bool,
     pub outbound_trusted: bool,
     pub inbound_trust_source: Option<crate::node::core::authorization::TrustSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub negotiated_capabilities: Option<u64>,
     /// Bounded counters only: no socket addresses, payloads or credentials.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport: Option<TransportSnapshot>,
@@ -113,7 +115,7 @@ pub(crate) struct ControlState {
     snapshot: Arc<Mutex<NodeSnapshot>>,
     events: broadcast::Sender<SequencedEvent>,
     trust_sources: Arc<Mutex<BTreeMap<String, crate::node::core::authorization::TrustSource>>>,
-    pub(crate) transfer: Option<crate::node::core::transfer::TransferService>,
+    max_peers: usize,
 }
 
 impl ControlState {
@@ -138,6 +140,7 @@ impl ControlState {
                 .collect();
         }
     }
+    #[cfg(test)]
     pub(crate) fn record_trust_source(
         &self,
         peer: NodeId,
@@ -147,6 +150,7 @@ impl ControlState {
             current.insert(peer.to_hex(), source);
         }
     }
+    #[cfg(test)]
     pub(crate) fn retain_trust_sources(
         &self,
         devices: &[crate::node::core::trusted_devices::TrustedDevice],
@@ -155,10 +159,7 @@ impl ControlState {
             sources.retain(|id, _| devices.iter().any(|device| &device.node_id == id));
         }
     }
-    pub(crate) fn new(
-        identity: NodeId,
-        transfer: Option<crate::node::core::transfer::TransferService>,
-    ) -> Self {
+    pub(crate) fn new(identity: NodeId, max_peers: usize) -> Self {
         let (events, _) = broadcast::channel(256);
         Self {
             snapshot: Arc::new(Mutex::new(NodeSnapshot {
@@ -168,11 +169,11 @@ impl ControlState {
             })),
             events,
             trust_sources: Default::default(),
-            transfer,
+            max_peers,
         }
     }
 
-    pub(crate) fn observe(&self, event: &SessionEvent) {
+    pub(crate) fn observe(&self, event: &SessionEvent, negotiated_capabilities: Option<u64>) {
         use crate::node::core::network_state::{NetworkLifecycle as N, PeerLifecycle as P};
         let Ok(mut state) = self.snapshot.lock() else {
             return;
@@ -214,9 +215,7 @@ impl ControlState {
                 {
                     return;
                 }
-                if !state.peers.contains_key(&id)
-                    && state.peers.len() >= crate::node::core::network_state::MAX_PEERS
-                {
+                if !state.peers.contains_key(&id) && state.peers.len() >= self.max_peers {
                     let retired = state
                         .peers
                         .iter()
@@ -247,6 +246,13 @@ impl ControlState {
                 }
                 .into();
                 if let P::Connected(auth) = lifecycle {
+                    peer.negotiated_capabilities = negotiated_capabilities.or_else(|| {
+                        state
+                            .peers
+                            .get(&id)
+                            .filter(|previous| previous.generation == *generation)
+                            .and_then(|previous| previous.negotiated_capabilities)
+                    });
                     peer.inbound_password = auth.inbound.password;
                     peer.inbound_trusted = auth.inbound.trusted_device;
                     if peer.inbound_trusted {
@@ -297,7 +303,7 @@ impl ControlState {
             SessionEvent::ShortIdResolved { short_id, peer } => {
                 let key = short_id.to_string();
                 if let Some(peer) = peer {
-                    if state.short_peers.len() < crate::node::core::network_state::MAX_PEERS
+                    if state.short_peers.len() < self.max_peers
                         || state.short_peers.contains_key(&key)
                     {
                         state.short_peers.insert(key, peer.to_hex());
@@ -345,72 +351,16 @@ impl ControlEvents {
     }
 }
 
-pub fn spawn(
+pub(crate) fn spawn<B>(
     identity: Identity,
     config: NodeSessionConfig,
-) -> std::io::Result<(NodeControl, ControlEvents)> {
-    let (handle, receiver) = crate::node::core::session::spawn(identity, config)?;
+    services: crate::node::core::session::SessionServices<B>,
+) -> std::io::Result<(NodeControl, ControlEvents)>
+where
+    B: crate::node::core::session::business::BusinessHandler,
+{
+    let (handle, receiver) = crate::node::core::session::spawn(identity, config, services)?;
     Ok((handle, ControlEvents { receiver }))
-}
-
-/// Explicit persistent file service; capability negotiation is finalized in P3.
-pub fn spawn_with_storage(
-    identity: Identity,
-    mut config: NodeSessionConfig,
-    tasks: &Path,
-    receive_root: PathBuf,
-) -> Result<(NodeControl, ControlEvents)> {
-    let (store, _) = crate::node::core::task_store::TaskStore::open(tasks)
-        .map_err(|e| Error::Protocol(e.to_string()))?;
-    config.transfer = Some(crate::node::core::transfer::TransferService::new(
-        store,
-        receive_root,
-    ));
-    spawn(identity, config).map_err(Error::Io)
-}
-
-pub enum NodeCommand {
-    Connect {
-        peer: NodeId,
-        password: SecretPassword,
-    },
-    ConnectTrusted {
-        peer: NodeId,
-    },
-    StartTunnel {
-        rule_id: String,
-    },
-    StopTunnel {
-        rule_id: String,
-    },
-    SendPaths {
-        peer: NodeId,
-        paths: Vec<PathBuf>,
-    },
-    Pause {
-        task: TaskId,
-    },
-    Resume {
-        peer: NodeId,
-        task: TaskId,
-    },
-    ConfirmDirectory {
-        peer: NodeId,
-        request: TaskId,
-    },
-    CancelDirectory {
-        request: TaskId,
-    },
-    StartSpeed {
-        peer: NodeId,
-        direction: crate::node::core::config::SpeedtestDirection,
-        seconds: u16,
-    },
-    StopSpeed {
-        peer: NodeId,
-        task: TaskId,
-    },
-    Stop,
 }
 
 impl NodeControl {
@@ -437,95 +387,6 @@ impl NodeControl {
     pub fn subscribe(&self) -> Result<(NodeSnapshot, broadcast::Receiver<SequencedEvent>)> {
         self.control.subscribe()
     }
-    pub fn execute(&self, command: NodeCommand) -> Result<()> {
-        let result = match command {
-            NodeCommand::Connect { peer, password } => {
-                self.connect_peer_with_password(peer, password)
-            }
-            NodeCommand::ConnectTrusted { peer } => self.connect_peer_trusted(peer),
-            NodeCommand::StartTunnel { rule_id } => self.start_tunnel_rule(rule_id),
-            NodeCommand::StopTunnel { rule_id } => self.stop_tunnel_rule(rule_id),
-            NodeCommand::SendPaths { peer, paths } => self.send_paths(peer, paths),
-            NodeCommand::Pause { task } => self.pause_task(task),
-            NodeCommand::Resume { peer, task } => self.resume_task(peer, task),
-            NodeCommand::ConfirmDirectory { peer, request } => {
-                self.confirm_directory(peer, request)
-            }
-            NodeCommand::CancelDirectory { request } => self.cancel_directory_preview(request),
-            NodeCommand::StartSpeed {
-                peer,
-                direction,
-                seconds,
-            } => self.start_speed(peer, direction, seconds),
-            NodeCommand::StopSpeed { peer, task } => self.cancel_speed(peer, task),
-            NodeCommand::Stop => {
-                self.shutdown();
-                Ok(())
-            }
-        };
-        result.map_err(Error::Protocol)
-    }
-    pub fn task_snapshot(&self) -> Result<Option<crate::node::core::snapshot::Snapshot>> {
-        self.control
-            .transfer
-            .as_ref()
-            .map(|service| service.ui_snapshot())
-            .transpose()
-    }
-}
-
-impl NodeControl {
-    fn file_service(&self) -> Result<&crate::node::core::transfer::TransferService> {
-        self.control
-            .transfer
-            .as_ref()
-            .ok_or_else(|| Error::Protocol("文件服务未启用".into()))
-    }
-    pub async fn cancel_task(&self, task: TaskId) -> Result<()> {
-        self.file_service()?.cancel_task(task).await
-    }
-    pub fn set_auto_resume(&self, enabled: bool) -> Result<()> {
-        self.file_service()?.set_auto_resume(enabled);
-        Ok(())
-    }
-    pub fn set_send_limit(&self, limit: u8) -> Result<()> {
-        self.file_service()?.set_send_limit(limit)
-    }
-    pub fn set_file_limits(&self, limits: crate::node::core::bandwidth::FileLimits) -> Result<()> {
-        self.file_service()?.set_file_limits(limits)
-    }
-    pub fn set_receive_root(&self, root: PathBuf) -> Result<()> {
-        self.file_service()?.set_receive_root(root);
-        Ok(())
-    }
-    pub fn set_receive_safety_mib(&self, value: u16) -> Result<()> {
-        self.file_service()?.receive_space.set_safety_mib(value)
-    }
-    pub fn remove_completed_task(&self, task: &TaskId) -> Result<()> {
-        self.file_service()?.remove_completed_task(task)
-    }
-    pub fn remove_completed_history(
-        &self,
-        tasks: std::collections::BTreeSet<TaskId>,
-    ) -> Result<Vec<TaskId>> {
-        self.file_service()?.remove_completed_history(tasks)
-    }
-    pub fn delete_completed_receive_file(&self, task: &TaskId) -> Result<()> {
-        self.file_service()?.delete_completed_receive_file(task)
-    }
-    pub fn select_detail(
-        &self,
-        selection: Option<crate::node::core::task_details::Selection>,
-    ) -> Result<()> {
-        self.file_service()?.select_detail(selection);
-        Ok(())
-    }
-    pub fn reveal_task(
-        &self,
-        selection: &crate::node::core::task_details::Selection,
-    ) -> Result<PathBuf> {
-        self.file_service()?.reveal_task(selection)
-    }
 }
 
 #[cfg(test)]
@@ -535,7 +396,7 @@ mod transport_tests {
     #[test]
     fn transport_counters_cannot_cross_peer_generations() {
         let id = Identity::generate().node_id();
-        let state = ControlState::new(id, None);
+        let state = ControlState::new(id, crate::node::core::network_state::DEFAULT_MAX_PEERS);
         state.snapshot.lock().unwrap().peers.insert(
             id.to_hex(),
             PeerSnapshot {
@@ -584,6 +445,36 @@ mod transport_tests {
     }
 
     #[test]
+    fn peer_snapshot_and_short_id_cache_follow_instance_capacity() {
+        let local = Identity::generate().node_id();
+        let capacity = 3;
+        let state = ControlState::new(local, capacity);
+        for generation in 1..=capacity as u64 + 1 {
+            state.observe(
+                &SessionEvent::PeerState {
+                    peer: Identity::generate().node_id(),
+                    generation,
+                    state: crate::node::core::network_state::PeerLifecycle::Disconnected,
+                },
+                None,
+            );
+        }
+        assert_eq!(state.snapshot.lock().unwrap().peers.len(), capacity);
+
+        for index in 0..capacity as u32 + 1 {
+            state.observe(
+                &SessionEvent::ShortIdResolved {
+                    short_id: crate::discovery::short_id::ShortId::new(100_000_000 + index)
+                        .unwrap(),
+                    peer: Some(Identity::generate().node_id()),
+                },
+                None,
+            );
+        }
+        assert_eq!(state.snapshot.lock().unwrap().short_peers.len(), capacity);
+    }
+
+    #[test]
     fn older_peer_snapshots_need_no_transport_counters() {
         let peer: PeerSnapshot = serde_json::from_value(serde_json::json!({
             "node_id":"peer", "generation":1, "phase":"connected",
@@ -599,5 +490,27 @@ mod transport_tests {
                 .get("transport")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn peer_capabilities_follow_the_authenticated_generation() {
+        use crate::node::core::network_state::PeerLifecycle;
+        use crate::node::core::remote_auth::RemoteAuthorization;
+        let state = ControlState::new(Identity::generate().node_id(), 8);
+        let peer = Identity::generate().node_id();
+        let connected = |generation| SessionEvent::PeerState {
+            peer,
+            generation,
+            state: PeerLifecycle::Connected(RemoteAuthorization::default()),
+        };
+        let read_capabilities =
+            || state.snapshot.lock().unwrap().peers[&peer.to_hex()].negotiated_capabilities;
+        let tcp = veytrane_node::capability::CAP_TCP_TUNNEL;
+        state.observe(&connected(1), Some(tcp));
+        state.observe(&connected(1), None);
+        assert_eq!(read_capabilities(), Some(tcp));
+        state.observe(&connected(2), None);
+        state.observe(&connected(1), Some(tcp));
+        assert_eq!(read_capabilities(), None);
     }
 }

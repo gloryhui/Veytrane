@@ -1,12 +1,15 @@
 //! Small authoritative UI projection. No manifests, tokens or remote absolute paths.
 use crate::identity::NodeId;
-use crate::node::core::queue::QueueMetrics;
+#[cfg(feature = "node-speed")]
 use crate::node::core::speed::{SpeedSnapshot, SpeedStatus};
-use crate::node::core::task_model::{TaskDirection, TaskId, TaskRecord, TaskState};
-use std::{
-    collections::{HashMap, HashSet},
-    time::{Duration, Instant},
-};
+use std::collections::HashMap;
+#[cfg(feature = "node-speed")]
+use std::time::{Duration, Instant};
+
+#[cfg(feature = "agent-files")]
+mod file_rows;
+#[cfg(feature = "agent-files")]
+pub use file_rows::{GroupRow, ListRow, Snapshot, TaskFilter, TaskRow, state_label};
 /// Bounded UI diagnostics follow the same generation fence as peer lifecycle.
 pub fn project_peer_path(
     paths: &mut HashMap<NodeId, (u64, String)>,
@@ -24,7 +27,7 @@ pub fn project_peer_path(
     {
         return false;
     }
-    if paths.len() >= crate::node::core::network_state::MAX_PEERS
+    if paths.len() >= crate::node::core::network_state::DEFAULT_MAX_PEERS
         && !paths.contains_key(&peer)
         && let Some(oldest) = paths
             .iter()
@@ -37,266 +40,17 @@ pub fn project_peer_path(
     true
 }
 
-#[derive(Clone, Debug)]
-pub struct TaskRow {
-    pub id: TaskId,
-    pub group: Option<TaskId>,
-    pub name: String,
-    pub peer: NodeId,
-    pub direction: TaskDirection,
-    pub state: TaskState,
-    pub total: u64,
-    pub confirmed: u64,
-    pub rate: f64,
-    pub diagnostic: Option<&'static str>,
-    pub retryable: bool,
-    pub auto_waiting: bool,
-    pub can_delete_file: bool,
-}
-impl TaskRow {
-    pub fn from_record(r: &TaskRecord, rate: f64) -> Self {
-        let total = r.manifest_identity().total_bytes();
-        Self {
-            id: r.task_id().clone(),
-            group: r.group_id().cloned(),
-            name: r.relative_path().map(str::to_owned).unwrap_or_else(|| {
-                r.local_path()
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned()
-            }),
-            peer: NodeId::from_hex(r.peer_id().as_str()).expect("validated persisted peer"),
-            direction: r.direction(),
-            state: r.state(),
-            total,
-            confirmed: if r.state() == TaskState::Completed {
-                total
-            } else {
-                r.progress_hint()
-                    .map_or(0, |p| p.verified_bytes())
-                    .min(total)
-            },
-            rate: if r.state() == TaskState::Transferring {
-                rate.max(0.)
-            } else {
-                0.
-            },
-            diagnostic: r.diagnostic().map(|d| d.safe_message()),
-            auto_waiting: false,
-            retryable: r.diagnostic().is_some_and(|d| d.is_retryable()),
-            can_delete_file: r.direction() == TaskDirection::Receive
-                && r.state() == TaskState::Completed
-                && r.file_details()
-                    .is_some_and(|details| details.receipt_committed),
-        }
-    }
-    pub fn percent(&self) -> f64 {
-        if self.total == 0 {
-            if self.state == TaskState::Completed {
-                100.
-            } else {
-                0.
-            }
-        } else {
-            self.confirmed as f64 * 100. / self.total as f64
-        }
-    }
-    pub fn can_pause(&self) -> bool {
-        self.auto_waiting
-            || matches!(
-                self.state,
-                TaskState::Queued
-                    | TaskState::Connecting
-                    | TaskState::Negotiating
-                    | TaskState::Transferring
-            )
-    }
-    pub fn can_continue(&self) -> bool {
-        !self.auto_waiting
-            && (matches!(self.state, TaskState::Paused | TaskState::Interrupted)
-                || (self.state == TaskState::Failed && self.retryable))
-    }
-    pub fn can_remove_history(&self) -> bool {
-        self.state == TaskState::Completed
-    }
-    pub fn can_delete_file(&self) -> bool {
-        self.can_delete_file
-    }
-    pub fn state_label(&self) -> &'static str {
-        if self.auto_waiting {
-            "等待自动恢复（重新连接并验证权限）"
-        } else {
-            state_label(self.state)
-        }
-    }
-}
-pub fn state_label(state: TaskState) -> &'static str {
-    match state {
-        TaskState::Scanning => "扫描中",
-        TaskState::Queued => "排队中",
-        TaskState::Connecting => "连接中",
-        TaskState::Negotiating => "协商中",
-        TaskState::Transferring => "传输中",
-        TaskState::Pausing => "正在暂停",
-        TaskState::Paused => "已暂停",
-        TaskState::Finalizing => "正在发布确认",
-        TaskState::Completed => "已完成",
-        TaskState::Interrupted => "中断待继续",
-        TaskState::Failed => "失败",
-    }
-}
-#[derive(Clone, Debug)]
-pub struct GroupRow {
-    pub id: TaskId,
-    pub name: String,
-    pub children: usize,
-    pub matched: usize,
-    pub complete: usize,
-    pub failures: usize,
-    pub total: u64,
-    pub confirmed: u64,
-}
-impl GroupRow {
-    pub fn label(&self) -> String {
-        let state = if self.complete == self.children {
-            "全部完成"
-        } else if self.failures > 0 {
-            "部分中断/失败"
-        } else {
-            "进行中"
-        };
-        let mut label = format!(
-            "{} · {state} · {}/{} 项 · {} / {} 字节",
-            self.name, self.complete, self.children, self.confirmed, self.total
-        );
-        if self.matched < self.children {
-            label.push_str(&format!(
-                " · 筛选命中 {}/{} 项",
-                self.matched, self.children
-            ));
-        }
-        label
-    }
-}
-#[derive(Clone, Debug)]
-pub enum ListRow {
-    Group(GroupRow),
-    Task(TaskRow),
-}
-pub struct Snapshot {
-    pub detail_selection: Option<crate::node::core::task_details::Selection>,
-    pub detail: Option<crate::node::core::task_details::Detail>,
-    pub space: crate::node::core::space_budget::Summary,
-    pub tasks: Vec<TaskRow>,
-    pub queue: QueueMetrics,
-    pub speeds: HashMap<NodeId, SpeedSnapshot>,
-}
-impl Snapshot {
-    pub fn list(&self, expanded: &HashSet<TaskId>) -> Vec<ListRow> {
-        self.filtered_list(expanded, &TaskFilter::default(), &[])
-    }
-    pub fn filtered_list(
-        &self,
-        expanded: &HashSet<TaskId>,
-        filter: &TaskFilter,
-        devices: &[crate::node::core::trusted_devices::TrustedDevice],
-    ) -> Vec<ListRow> {
-        let mut groups: HashMap<TaskId, GroupRow> = HashMap::new();
-        for t in &self.tasks {
-            if let Some(id) = &t.group {
-                let g = groups.entry(id.clone()).or_insert_with(|| GroupRow {
-                    id: id.clone(),
-                    name: t.name.split('/').next().unwrap_or(&t.name).to_owned(),
-                    children: 0,
-                    matched: 0,
-                    complete: 0,
-                    failures: 0,
-                    total: 0,
-                    confirmed: 0,
-                });
-                g.children += 1;
-                g.matched += usize::from(filter.matches(t, devices));
-                g.complete += usize::from(t.state == TaskState::Completed);
-                g.failures += usize::from(matches!(
-                    t.state,
-                    TaskState::Failed | TaskState::Interrupted
-                ));
-                g.total = g.total.saturating_add(t.total);
-                g.confirmed = g.confirmed.saturating_add(t.confirmed);
-            }
-        }
-        let mut seen = HashSet::new();
-        let mut rows = Vec::new();
-        for t in &self.tasks {
-            if !filter.matches(t, devices) {
-                continue;
-            }
-            if let Some(id) = &t.group {
-                if seen.insert(id.clone()) {
-                    rows.push(ListRow::Group(groups[id].clone()));
-                }
-                if !filter.active() && !expanded.contains(id) {
-                    continue;
-                }
-            }
-            rows.push(ListRow::Task(t.clone()));
-        }
-        rows
-    }
-}
-
-#[derive(Clone, Default)]
-pub struct TaskFilter {
-    pub query: String,
-    pub peer: Option<NodeId>,
-    pub direction: Option<TaskDirection>,
-    pub state: Option<TaskState>,
-}
-impl TaskFilter {
-    pub fn active(&self) -> bool {
-        !self.query.trim().is_empty()
-            || self.peer.is_some()
-            || self.direction.is_some()
-            || self.state.is_some()
-    }
-    pub fn matches(
-        &self,
-        row: &TaskRow,
-        devices: &[crate::node::core::trusted_devices::TrustedDevice],
-    ) -> bool {
-        if self.peer.is_some_and(|p| p != row.peer)
-            || self.direction.is_some_and(|d| d != row.direction)
-            || self.state.is_some_and(|s| s != row.state)
-        {
-            return false;
-        }
-        let alias = devices
-            .iter()
-            .find(|d| d.node_id == row.peer.to_hex())
-            .map_or("", |d| d.display_name.as_str());
-        let text = format!(
-            "{} {} {} {}",
-            row.name,
-            row.peer.to_hex(),
-            row.peer.short(),
-            alias
-        )
-        .to_lowercase();
-        self.query
-            .to_lowercase()
-            .split_whitespace()
-            .all(|word| text.contains(word))
-    }
-}
+#[cfg(feature = "node-speed")]
 #[derive(Clone)]
 pub struct SpeedView {
     pub snapshot: SpeedSnapshot,
     pub instant: f64,
     updated: Instant,
 }
+#[cfg(feature = "node-speed")]
 #[derive(Default)]
 pub struct SpeedViews(pub HashMap<NodeId, SpeedView>);
+#[cfg(feature = "node-speed")]
 impl SpeedViews {
     pub fn update(&mut self, incoming: HashMap<NodeId, SpeedSnapshot>, now: Instant) {
         for (peer, old) in &mut self.0 {
@@ -339,7 +93,7 @@ impl SpeedViews {
                 },
             );
         }
-        while self.0.len() > crate::node::core::network_state::MAX_PEERS {
+        while self.0.len() > crate::node::core::network_state::DEFAULT_MAX_PEERS {
             let oldest = self
                 .0
                 .iter()
@@ -365,9 +119,12 @@ pub fn can_trust_peer(
         && matches!(state, Some(crate::node::core::network_state::PeerLifecycle::Connected(a)) if a.inbound.password)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "agent-files", feature = "node-speed"))]
 mod tests {
     use super::*;
+    use crate::node::core::queue::QueueMetrics;
+    use crate::node::core::task_model::{TaskDirection, TaskId, TaskState};
+    use std::collections::HashSet;
     use crate::node::core::protocol::SpeedDirection;
     #[test]
     fn combined_filters_show_matching_children_with_whole_group_truth() {
@@ -399,11 +156,8 @@ mod tests {
         other.peer = crate::identity::Identity::generate().node_id();
         let view = Snapshot {
             space: Default::default(),
-            detail_selection: None,
-            detail: None,
             tasks: vec![first.clone(), second, other],
             queue: crate::node::core::queue::TaskQueue::default().metrics(),
-            speeds: HashMap::new(),
         };
         let devices = [crate::node::core::trusted_devices::TrustedDevice::new(
             peer,
@@ -525,8 +279,6 @@ mod tests {
         b.confirmed = 4;
         let view = Snapshot {
             space: Default::default(),
-            detail_selection: None,
-            detail: None,
             tasks: vec![a, b],
             queue: QueueMetrics {
                 pending: 0,
@@ -535,7 +287,6 @@ mod tests {
                 limit: 1,
                 converging: false,
             },
-            speeds: HashMap::new(),
         };
         let collapsed = view.list(&HashSet::new());
         assert_eq!(collapsed.len(), 1);
@@ -564,7 +315,7 @@ mod tests {
             rtt: Duration::ZERO,
         };
         views.update(HashMap::from([(oldest, template.clone())]), now);
-        for n in 1..=crate::node::core::network_state::MAX_PEERS {
+        for n in 1..=crate::node::core::network_state::DEFAULT_MAX_PEERS {
             let peer = crate::identity::Identity::generate().node_id();
             let mut s = template.clone();
             s.test_id = TaskId::generate();
@@ -578,7 +329,10 @@ mod tests {
         s.test_id = TaskId::generate();
         s.status = SpeedStatus::Running;
         views.update(HashMap::from([(active, s)]), now + Duration::from_secs(30));
-        assert_eq!(views.0.len(), crate::node::core::network_state::MAX_PEERS);
+        assert_eq!(
+            views.0.len(),
+            crate::node::core::network_state::DEFAULT_MAX_PEERS
+        );
         assert!(!views.0.contains_key(&oldest));
         assert_eq!(views.0[&active].snapshot.status, SpeedStatus::Running);
     }
@@ -688,7 +442,7 @@ mod network_path_tests {
     #[test]
     fn gui_peer_path_diagnostics_remain_bounded() {
         let mut paths = HashMap::new();
-        let capacity = crate::node::core::network_state::MAX_PEERS;
+        let capacity = crate::node::core::network_state::DEFAULT_MAX_PEERS;
         for generation in 1..=(2 * capacity) as u64 {
             let peer = Identity::generate().node_id();
             assert!(project_peer_path(
@@ -699,7 +453,10 @@ mod network_path_tests {
                 "IPv6 / IPv4 候选".into()
             ));
         }
-        assert_eq!(paths.len(), crate::node::core::network_state::MAX_PEERS);
+        assert_eq!(
+            paths.len(),
+            crate::node::core::network_state::DEFAULT_MAX_PEERS
+        );
         assert!(
             paths
                 .values()

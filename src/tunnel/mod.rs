@@ -21,15 +21,14 @@
 //! - 服务端只接受 `allowed_peers` 白名单里的节点。
 
 use std::collections::HashMap;
-use std::future::Future;
 use std::net::SocketAddr;
+#[cfg(feature = "standalone-files")]
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use quinn::{Connection, RecvStream, SendStream};
-use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
@@ -43,7 +42,9 @@ pub mod supervisor;
 use crate::protocol::frame::{read_frame, write_frame};
 use crate::protocol::message::ControlMessage;
 use crate::speedtest::serve_speedtest;
-use crate::transfer::receiver::receive_file_on_stream;
+#[cfg(feature = "standalone-files")]
+use crate::transfer::receiver::serve_manifest;
+#[cfg(feature = "standalone-files")]
 use crate::transfer::sender::{SendReport, send_file_after_handshake};
 use crate::transport::handshake::handshake_responder;
 use crate::transport::quic::{
@@ -56,9 +57,12 @@ pub const DEFAULT_MAX_PENDING_HANDSHAKES: usize = 64;
 /// 单条认证连接最多同时处理的业务双向流。
 pub const DEFAULT_MAX_BUSINESS_STREAMS: usize = 16;
 /// 一个 serve 会话最多同时落盘的文件数。
+#[cfg(feature = "standalone-files")]
 pub const DEFAULT_MAX_FILE_RECEIVES: usize = 4;
-/// Maximum concurrent local TCP connections served by one desktop rule.
-pub const DEFAULT_MAX_TUNNEL_STREAMS: usize = 32;
+pub use veytrane_tcp::{
+    DEFAULT_MAX_TUNNEL_STREAMS, ForwardStreamOwner, bridge_tcp, connect_allowed_target,
+    forward_on_authenticated_session, forward_with_owner,
+};
 
 /// 空闲多久后重新打洞（默认 2 分钟，比常见的 NAT 映射超时短一些）。
 pub const DEFAULT_RE_PUNCH_AFTER: Duration = Duration::from_secs(120);
@@ -71,6 +75,7 @@ pub struct ServeConfig {
     /// 允许转发到的目标地址白名单。
     pub forwards: Vec<SocketAddr>,
     /// 接收到的文件存这个目录。为 `None` 表示不收文件。
+    #[cfg(feature = "standalone-files")]
     pub recv_dir: Option<PathBuf>,
     /// 空闲多久后重新打洞。
     ///
@@ -83,6 +88,7 @@ pub struct ServeConfig {
     /// 单条已认证 QUIC 连接的业务流上限。
     pub max_business_streams: usize,
     /// 当前 serve 会话的并发文件接收上限。
+    #[cfg(feature = "standalone-files")]
     pub max_file_receives: usize,
     /// 认证连接在没有任何业务流时允许保持多久。
     pub connection_idle_timeout: Duration,
@@ -96,10 +102,12 @@ impl ServeConfig {
         Self {
             allowed_peers: Vec::new(),
             forwards: Vec::new(),
+            #[cfg(feature = "standalone-files")]
             recv_dir: None,
             re_punch_after: DEFAULT_RE_PUNCH_AFTER,
             max_pending_handshakes: DEFAULT_MAX_PENDING_HANDSHAKES,
             max_business_streams: DEFAULT_MAX_BUSINESS_STREAMS,
+            #[cfg(feature = "standalone-files")]
             max_file_receives: DEFAULT_MAX_FILE_RECEIVES,
             connection_idle_timeout: TRANSFER_IDLE_TIMEOUT,
             policy: None,
@@ -168,8 +176,12 @@ pub async fn serve_loop(
     if !config.has_peer_authorization() {
         warn!("没有指定允许的节点（--allow 或 --config），任何知道信令服务器的人都能连进来");
     }
-    if !config.has_target_authorization() && config.recv_dir.is_none() {
-        warn!("既没有配置转发目标，也没有配置接收目录，对端连上来也没事可做");
+    #[cfg(feature = "standalone-files")]
+    let has_receiver = config.recv_dir.is_some();
+    #[cfg(not(feature = "standalone-files"))]
+    let has_receiver = false;
+    if !config.has_target_authorization() && !has_receiver {
+        warn!("当前没有可提供给对端的服务");
     }
 
     loop {
@@ -272,6 +284,7 @@ pub async fn serve_session(
     drop(incoming_tx);
     let active = Arc::new(ActiveState::new());
     let pending = Arc::new(Semaphore::new(config.max_pending_handshakes));
+    #[cfg(feature = "standalone-files")]
     let file_receives = Arc::new(Semaphore::new(config.max_file_receives));
     let connections = Arc::new(Mutex::new(ConnectionRegistry::default()));
     let grace = config.re_punch_after;
@@ -359,13 +372,18 @@ pub async fn serve_session(
                     info!(peer = %winner.peer.short(), path_kind = "relay", family = %crate::net::AddressFamily::of(connection.remote_address()), remote = %connection.remote_address(), "对端已通过端到端认证");
                     let config = config.clone();
                     let active = active.clone();
+                    #[cfg(feature = "standalone-files")]
                     let file_receives = file_receives.clone();
                     let connections = connections.clone();
                     connection_tasks.spawn(async move {
                         let id = connections.lock().unwrap().insert(connection.clone());
                         drop(winner.permit);
                         let _active = ActiveSession::new(active);
-                        if let Err(error) = serve_streams(connection, winner.peer, config, file_receives).await { warn!(%error); }
+                        if let Err(error) = serve_streams(
+                            connection, winner.peer, config,
+                            #[cfg(feature = "standalone-files")]
+                            file_receives,
+                        ).await { warn!(%error); }
                         connections.lock().unwrap().remove(id);
                     });
                 } else if let Some(Ok(Err(error))) = result { debug!(%error, "Relay attempt ended"); }
@@ -420,6 +438,7 @@ pub async fn serve_session(
         let identity = identity.clone();
         let config = config.clone();
         let active = Arc::clone(&active);
+        #[cfg(feature = "standalone-files")]
         let file_receives = Arc::clone(&file_receives);
         let connections = Arc::clone(&connections);
         let authenticated_tx = authenticated_tx.clone();
@@ -441,6 +460,7 @@ pub async fn serve_session(
                 &identity,
                 config,
                 active,
+                #[cfg(feature = "standalone-files")]
                 file_receives,
                 permit,
                 authenticated_tx,
@@ -524,7 +544,7 @@ impl<T> ConnectionRegistry<T> {
         std::mem::take(&mut self.entries).into_values()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "standalone-files"))]
     fn len(&self) -> usize {
         self.entries.len()
     }
@@ -584,6 +604,7 @@ async fn serve_connection(
     identity: &Identity,
     config: ServeConfig,
     active: Arc<ActiveState>,
+    #[cfg(feature = "standalone-files")]
     file_receives: Arc<Semaphore>,
     pending_permit: OwnedSemaphorePermit,
     authenticated: Option<mpsc::Sender<(NodeId, Connection)>>,
@@ -619,17 +640,24 @@ async fn serve_connection(
     let _active = ActiveSession::new(active);
     info!(peer = %peer_id.short(), %remote, "对端已通过认证");
 
-    serve_streams(connection, peer_id, config, file_receives).await
+    serve_streams(
+        connection,
+        peer_id,
+        config,
+        #[cfg(feature = "standalone-files")]
+        file_receives,
+    )
+    .await
 }
 
 /// 循环处理这条连接上开出来的每一条双向流。
 ///
-/// 流的类型由第一个消息决定：`Manifest` 是传文件，`TunnelOpen` 是开隧道。
-/// 这样一个 `serve` 进程就能同时提供两种服务，不用开两个端口。
+/// 流的类型由首帧决定。启用文件模块的构建也接收 `Manifest`。
 async fn serve_streams(
     connection: Connection,
     peer_id: NodeId,
     config: ServeConfig,
+    #[cfg(feature = "standalone-files")]
     file_receives: Arc<Semaphore>,
 ) -> Result<()> {
     let streams = Arc::new(Semaphore::new(config.max_business_streams));
@@ -686,6 +714,7 @@ async fn serve_streams(
         };
 
         let config = config.clone();
+        #[cfg(feature = "standalone-files")]
         let file_receives = Arc::clone(&file_receives);
         let connection_for_stream = connection.clone();
         stream_tasks.spawn(async move {
@@ -717,56 +746,17 @@ async fn serve_streams(
                     }
                 }
 
+                #[cfg(feature = "standalone-files")]
                 ControlMessage::Manifest(manifest) => {
-                    // `read_frame` 已经在解码时校验过，这里是显式的 trust-boundary
-                    // 复查：清单一旦进了接收流程就会决定临时文件长度和分片下标。
-                    if let Err(err) = manifest.validate() {
-                        warn!(peer = %peer_id.short(), error = %err, "清单非法，拒绝接收");
-                        let _ = tokio::time::timeout(
-                            TRANSFER_IDLE_TIMEOUT,
-                            write_frame(
-                                &mut send,
-                                &ControlMessage::Abort {
-                                    reason: format!("清单非法: {err}"),
-                                },
-                            ),
-                        )
-                        .await;
-                        let _ = send.finish();
-                        return;
-                    }
-                    let Some(recv_dir) = config.recv_dir.clone() else {
-                        warn!(peer = %peer_id.short(), "收到文件但没配置接收目录，拒绝");
-                        let _ = send.finish();
-                        return;
-                    };
-                    let file_permit = match file_receives.try_acquire_owned() {
-                        Ok(permit) => permit,
-                        Err(_) => {
-                            warn!(peer = %peer_id.short(), "文件并发接收达到上限，拒绝新文件");
-                            let _ = tokio::time::timeout(
-                                TRANSFER_IDLE_TIMEOUT,
-                                write_frame(
-                                    &mut send,
-                                    &ControlMessage::Abort {
-                                        reason: "文件并发接收达到上限".into(),
-                                    },
-                                ),
-                            )
-                            .await;
-                            let _ = send.finish();
-                            return;
-                        }
-                    };
-                    let _file_permit = file_permit;
-                    match receive_file_on_stream(send, recv, *manifest, &recv_dir, peer_id).await {
-                        Ok(report) => info!(
-                            path = %report.output_path.display(),
-                            bytes = report.total_len,
-                            "文件接收完成"
-                        ),
-                        Err(err) => warn!(error = %err, "文件接收失败"),
-                    }
+                    serve_manifest(
+                        send,
+                        recv,
+                        *manifest,
+                        config.recv_dir.as_deref(),
+                        peer_id,
+                        file_receives,
+                    )
+                    .await;
                 }
 
                 ControlMessage::SpeedTestOpen {
@@ -874,252 +864,7 @@ async fn handle_tunnel_request(
 
     info!(%target_addr, "隧道已建立");
     write_frame(&mut send, &ControlMessage::TunnelReady).await?;
-    splice(tcp, send, recv).await
-}
-
-/// Check the serve-side target allowlist before opening its TCP socket.
-/// Desktop's protocol adapter uses the same check as the existing tunnel core.
-pub async fn connect_allowed_target(
-    target: SocketAddr,
-    allowed: &[SocketAddr],
-) -> Result<TcpStream> {
-    if !allowed.contains(&target) {
-        let reason = format!(
-            "目标 {target} 不在允许转发的列表里（当前允许：{}）",
-            allowed
-                .iter()
-                .map(|addr| addr.to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-        warn!(%target, "拒绝了未经授权的转发请求");
-        return Err(Error::Protocol(reason));
-    }
-
-    TcpStream::connect(target)
-        .await
-        .map_err(|err| Error::Transport(format!("连接 {target} 失败: {err}")))
-}
-
-/// Reuse the tunnel core's TCP/QUIC bidirectional copy loop from another
-/// authenticated session protocol adapter.
-pub async fn bridge_tcp(tcp: TcpStream, send: SendStream, recv: RecvStream) -> Result<()> {
-    splice(tcp, send, recv).await
-}
-
-/// Structured owner of accepted TCP flows, independent from individual listeners.
-pub struct ForwardStreamOwner {
-    closed: AtomicBool,
-    tasks: Mutex<JoinSet<()>>,
-    slots: Arc<Semaphore>,
-    limit: usize,
-}
-impl ForwardStreamOwner {
-    pub fn new(limit: usize) -> Self {
-        Self {
-            closed: AtomicBool::new(false),
-            tasks: Mutex::new(JoinSet::new()),
-            slots: Arc::new(Semaphore::new(limit)),
-            limit,
-        }
-    }
-    pub fn active(&self) -> usize {
-        self.limit.saturating_sub(self.slots.available_permits())
-    }
-    /// Reserve the same node TCP budget for a flow supervised by a peer task.
-    pub(crate) fn try_reserve(&self) -> Option<OwnedSemaphorePermit> {
-        if self.closed.load(Ordering::Acquire) {
-            return None;
-        }
-        let permit = self.slots.clone().try_acquire_owned().ok()?;
-        if self.closed.load(Ordering::Acquire) {
-            return None;
-        }
-        Some(permit)
-    }
-    pub(crate) fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) -> bool {
-        let Some(permit) = self.try_reserve() else {
-            return false;
-        };
-        let mut tasks = self.tasks.lock().unwrap();
-        if self.closed.load(Ordering::Acquire) {
-            return false;
-        }
-        while tasks.try_join_next().is_some() {}
-        tasks.spawn(async move {
-            let _permit = permit;
-            task.await;
-        });
-        true
-    }
-    pub async fn shutdown(&self) {
-        self.closed.store(true, Ordering::Release);
-        let mut tasks = {
-            let mut owned = self.tasks.lock().unwrap();
-            std::mem::take(&mut *owned)
-        };
-        tasks.abort_all();
-        while tasks.join_next().await.is_some() {}
-    }
-}
-
-#[derive(Clone)]
-enum ForwardErrors {
-    Bounded(mpsc::Sender<String>),
-    Legacy(mpsc::UnboundedSender<String>),
-}
-impl ForwardErrors {
-    fn report(&self, error: String) {
-        match self {
-            Self::Bounded(sender) => {
-                let _ = sender.try_send(error);
-            }
-            Self::Legacy(sender) => {
-                let _ = sender.send(error);
-            }
-        }
-    }
-}
-
-/// Compatibility helper: stopping the listener also stops its accepted flows.
-pub async fn forward_on_authenticated_session<F, Fut>(
-    listener: TcpListener,
-    target: SocketAddr,
-    connections: watch::Receiver<Option<Connection>>,
-    shutdown: watch::Receiver<bool>,
-    errors: mpsc::UnboundedSender<String>,
-    open_stream: F,
-) -> Result<()>
-where
-    F: Fn(TcpStream, Connection, SocketAddr) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<()>> + Send + 'static,
-{
-    let owner = Arc::new(ForwardStreamOwner::new(DEFAULT_MAX_TUNNEL_STREAMS));
-    let result = forward_listener(
-        listener,
-        target,
-        connections,
-        shutdown,
-        ForwardErrors::Legacy(errors),
-        owner.clone(),
-        open_stream,
-    )
-    .await;
-    owner.shutdown().await;
-    result
-}
-
-/// Node lifetime owns accepted flows. Rule deletion only stops new acceptance.
-pub async fn forward_with_owner<F, Fut>(
-    listener: TcpListener,
-    target: SocketAddr,
-    connections: watch::Receiver<Option<Connection>>,
-    shutdown: watch::Receiver<bool>,
-    errors: mpsc::Sender<String>,
-    owner: Arc<ForwardStreamOwner>,
-    open_stream: F,
-) -> Result<()>
-where
-    F: Fn(TcpStream, Connection, SocketAddr) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<()>> + Send + 'static,
-{
-    forward_listener(
-        listener,
-        target,
-        connections,
-        shutdown,
-        ForwardErrors::Bounded(errors),
-        owner,
-        open_stream,
-    )
-    .await
-}
-
-async fn forward_listener<F, Fut>(
-    listener: TcpListener,
-    target: SocketAddr,
-    connections: watch::Receiver<Option<Connection>>,
-    mut shutdown: watch::Receiver<bool>,
-    errors: ForwardErrors,
-    owner: Arc<ForwardStreamOwner>,
-    open_stream: F,
-) -> Result<()>
-where
-    F: Fn(TcpStream, Connection, SocketAddr) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<()>> + Send + 'static,
-{
-    let actual = listener.local_addr()?;
-    let streams = Arc::new(Semaphore::new(DEFAULT_MAX_TUNNEL_STREAMS));
-    let open_stream = Arc::new(open_stream);
-    loop {
-        let accepted = tokio::select! {
-            biased;
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() { break }
-                continue;
-            }
-            accepted = listener.accept() => accepted,
-        };
-        let (tcp, from) = accepted
-            .map_err(|err| Error::Transport(format!("接受本地连接 {actual} 失败: {err}")))?;
-        let permit = match streams.clone().try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(_) => {
-                errors.report(format!("本机转发 {actual} 的并发连接已达上限"));
-                continue;
-            }
-        };
-        let connection = connections
-            .borrow()
-            .clone()
-            .filter(|connection| connection.close_reason().is_none());
-        let Some(connection) = connection else {
-            errors.report("对端尚未建立认证连接，本地 TCP 已关闭；连接就绪后请重试".into());
-            continue;
-        };
-        let task_errors = errors.clone();
-        let open_stream = open_stream.clone();
-        if !owner.spawn(async move {
-            let _permit = permit;
-            if let Err(error) = open_stream(tcp, connection, target).await {
-                task_errors.report(error.to_string());
-                debug!(%from, %target, %error, "本机转发连接失败");
-            }
-        }) {
-            errors.report("节点 TCP 业务流并发已达上限".into());
-        }
-    }
-    // listener drops here; accepted work remains in the node's structured owner.
-    Ok(())
-}
-
-/// 把一条 TCP 连接和一条 QUIC 双向流对接起来，双向搬字节。
-async fn splice(
-    tcp: TcpStream,
-    mut quic_send: SendStream,
-    mut quic_recv: RecvStream,
-) -> Result<()> {
-    let (mut tcp_read, mut tcp_write) = tcp.into_split();
-
-    // 上行：TCP → QUIC。
-    let up = async {
-        let copied = tokio::io::copy(&mut tcp_read, &mut quic_send).await?;
-        // 本端读完就把写方向关掉，让对端看到 EOF（半关闭语义）。
-        let _ = quic_send.finish();
-        Ok::<u64, Error>(copied)
-    };
-
-    // 下行：QUIC → TCP。
-    let down = async {
-        let copied = tokio::io::copy(&mut quic_recv, &mut tcp_write).await?;
-        let _ = tcp_write.shutdown().await;
-        Ok::<u64, Error>(copied)
-    };
-
-    // 两个方向都跑完才算这条隧道结束。
-    let (up_bytes, down_bytes) = tokio::try_join!(up, down)?;
-    tracing::debug!(up_bytes, down_bytes, "隧道关闭");
-    Ok(())
+    bridge_tcp(tcp, send, recv).await
 }
 
 /// 客户端：在本机 `listen` 上开监听，收到的每条 TCP 连接都从隧道送到对端。
@@ -1234,7 +979,7 @@ pub(crate) async fn open_tunnel(
         .await
         .map_err(|_| Error::Protocol("等待 TunnelReady 超时".into()))??
     {
-        Some(ControlMessage::TunnelReady) => splice(tcp, send, recv).await,
+        Some(ControlMessage::TunnelReady) => bridge_tcp(tcp, send, recv).await,
         Some(ControlMessage::TunnelError { reason }) => {
             let _ = send.finish();
             Err(Error::Transport(format!(
@@ -1253,6 +998,7 @@ pub(crate) async fn open_tunnel(
 ///
 /// 先自己完成握手并核对对端身份，再把发送流程交给 [`send_file_after_handshake`]，
 /// 避免握两次手（`send_file` 内部也会握手）。
+#[cfg(feature = "standalone-files")]
 pub async fn push_file(
     link: DirectLink,
     identity: Identity,
@@ -1268,7 +1014,7 @@ pub async fn push_file(
     Ok(report)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "standalone-files"))]
 mod tests {
     use super::*;
 
@@ -1281,22 +1027,6 @@ mod tests {
     use crate::nat::punch::PunchConfig;
     use crate::net::{DirectConfig, establish};
     use crate::tunnel::rules::TunnelRule;
-
-    #[tokio::test]
-    async fn reserved_service_flows_share_the_forward_budget_and_release_on_shutdown() {
-        let owner = ForwardStreamOwner::new(2);
-        let inbound = owner.try_reserve().unwrap();
-        assert!(owner.spawn(std::future::pending::<()>()));
-        assert_eq!(owner.active(), 2);
-        assert!(owner.try_reserve().is_none());
-        assert!(!owner.spawn(std::future::pending::<()>()));
-        drop(inbound);
-        let inbound = owner.try_reserve().unwrap();
-        owner.shutdown().await;
-        assert!(owner.try_reserve().is_none());
-        drop(inbound);
-        assert_eq!(owner.active(), 0);
-    }
 
     fn node_id(seed: u8) -> NodeId {
         // 用真实密钥推出来的节点 ID，保证和线上路径一致。

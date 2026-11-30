@@ -4,6 +4,152 @@ use std::{collections::BTreeSet, time::SystemTime};
 
 pub(super) const SAMPLE: Duration = Duration::from_secs(5);
 const REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
+const PATH_PROBE_INTERVAL: Duration = Duration::from_secs(1);
+const PATH_IDLE_CHECK: Duration = Duration::from_secs(5);
+pub(super) const PATH_RECOVERY_WINDOW: Duration = Duration::from_secs(10);
+
+#[derive(Debug, PartialEq, Eq)]
+enum PathCheck {
+    Wait,
+    Probe,
+    Suspect,
+    Responsive,
+    Paused,
+    Expired,
+}
+
+struct PathProbe {
+    acknowledgments: u64,
+    last_ack: time::Instant,
+    last_check: time::Instant,
+    probing: bool,
+    suspected_at: Option<time::Instant>,
+}
+
+impl PathProbe {
+    fn new(now: time::Instant, acknowledgments: u64) -> Self {
+        Self {
+            acknowledgments,
+            last_ack: now,
+            last_check: now,
+            probing: false,
+            suspected_at: None,
+        }
+    }
+
+    fn check(&mut self, now: time::Instant, acknowledgments: u64) -> PathCheck {
+        let gap = now.duration_since(self.last_check);
+        self.last_check = now;
+        let acknowledged = acknowledgments != self.acknowledgments;
+        if acknowledged || gap >= PATH_RECOVERY_WINDOW {
+            // A process that was suspended did not send probes during that time.
+            self.acknowledgments = acknowledgments;
+            self.last_ack = now;
+            self.probing = false;
+            return match (self.suspected_at.take(), acknowledged) {
+                (Some(_), true) => PathCheck::Responsive,
+                (Some(_), false) => PathCheck::Paused,
+                (None, _) => PathCheck::Wait,
+            };
+        }
+        if let Some(started) = self.suspected_at {
+            if now.duration_since(started) >= PATH_RECOVERY_WINDOW {
+                return PathCheck::Expired;
+            }
+            return PathCheck::Probe;
+        }
+        if self.probing {
+            self.suspected_at = Some(now);
+            return PathCheck::Suspect;
+        }
+        if now.duration_since(self.last_ack) >= PATH_IDLE_CHECK {
+            self.probing = true;
+            return PathCheck::Probe;
+        }
+        PathCheck::Wait
+    }
+}
+
+pub(super) async fn monitor_path(
+    connection: &quinn::Connection,
+    mut update: impl FnMut(PathObservation),
+) -> Option<quinn::ConnectionError> {
+    // QUIC DATAGRAM frames elicit transport ACKs without opening a business stream.
+    // The peer does not need an application-level heartbeat handler.
+    if connection.max_datagram_size().is_none() {
+        return Some(connection.closed().await);
+    }
+    let now = time::Instant::now();
+    let mut probe = PathProbe::new(now, connection.stats().frame_rx.acks);
+    let mut tick = time::interval_at(now + PATH_PROBE_INTERVAL, PATH_PROBE_INTERVAL);
+    tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    loop {
+        let cutoff = probe.suspected_at.map(|start| start + PATH_RECOVERY_WINDOW);
+        tokio::select! {
+            biased;
+            reason = connection.closed() => return Some(reason),
+            _ = async {
+                match cutoff {
+                    Some(at) => time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => {}
+            _ = tick.tick() => {}
+        }
+        let now = time::Instant::now();
+        let check = probe.check(now, connection.stats().frame_rx.acks);
+        match check {
+            PathCheck::Wait => continue,
+            PathCheck::Responsive | PathCheck::Paused => {
+                update(PathObservation::Cleared {
+                    acknowledged: check == PathCheck::Responsive,
+                });
+                continue;
+            }
+            PathCheck::Expired => return None,
+            PathCheck::Probe | PathCheck::Suspect => {}
+        }
+        if connection.send_datagram((&b"\x00"[..]).into()).is_err() {
+            return Some(connection.closed().await);
+        }
+        if check == PathCheck::Suspect {
+            update(PathObservation::Suspect(now));
+        }
+    }
+}
+
+pub(super) enum PathObservation {
+    Suspect(time::Instant),
+    Cleared { acknowledged: bool },
+}
+
+#[test]
+fn probes_each_second_and_expires_after_ten_seconds_without_ack() {
+    let start = time::Instant::now();
+    let mut probe = PathProbe::new(start, 7);
+    let check_at = |seconds| start + Duration::from_secs(seconds);
+    assert_eq!(probe.check(check_at(4), 7), PathCheck::Wait);
+    assert_eq!(probe.check(check_at(5), 7), PathCheck::Probe);
+    assert_eq!(probe.check(check_at(6), 7), PathCheck::Suspect);
+    for second in 7..16 {
+        assert_eq!(probe.check(check_at(second), 7), PathCheck::Probe);
+    }
+    assert_eq!(probe.check(check_at(16), 7), PathCheck::Expired);
+}
+
+#[test]
+fn ack_or_sleep_clears_the_pending_path_deadline() {
+    let start = time::Instant::now();
+    let check_at = |seconds| start + Duration::from_secs(seconds);
+    let mut probe = PathProbe::new(start, 0);
+    assert_eq!(probe.check(check_at(5), 0), PathCheck::Probe);
+    assert_eq!(probe.check(check_at(6), 0), PathCheck::Suspect);
+    assert_eq!(probe.check(check_at(7), 1), PathCheck::Responsive);
+    assert_eq!(probe.check(check_at(12), 1), PathCheck::Probe);
+    assert_eq!(probe.check(check_at(13), 1), PathCheck::Suspect);
+    assert_eq!(probe.check(check_at(30), 1), PathCheck::Paused);
+    assert_eq!(probe.check(check_at(31), 1), PathCheck::Wait);
+}
 
 #[derive(Default)]
 struct Attempt {
@@ -14,6 +160,8 @@ struct Attempt {
     auth_failed: bool,
     connected_before: bool,
     failures: u32,
+    transport_failures: VecDeque<Duration>,
+    last_rotation: Option<Duration>,
     retry_at: Duration,
 }
 
@@ -44,11 +192,16 @@ pub(super) struct Recovery {
     candidate: Option<BTreeSet<String>>,
     pending_change: Option<RefreshReason>,
     last_refresh: Duration,
-    failures: VecDeque<Duration>,
     attempts: HashMap<NodeId, Attempt>,
+    capacity: usize,
 }
 impl Default for Recovery {
     fn default() -> Self {
+        Self::new(crate::node::core::network_state::DEFAULT_MAX_PEERS)
+    }
+}
+impl Recovery {
+    pub(super) fn new(capacity: usize) -> Self {
         Self {
             started: time::Instant::now(),
             last_tick: time::Instant::now(),
@@ -57,11 +210,18 @@ impl Default for Recovery {
             candidate: None,
             pending_change: None,
             last_refresh: Duration::ZERO,
-            failures: VecDeque::new(),
             attempts: HashMap::new(),
+            capacity,
         }
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RecoveryAction {
+    Refresh(&'static str),
+    Rotate(NodeId),
+}
+
 impl Recovery {
     pub fn event(&mut self, event: &SessionEvent) {
         let SessionEvent::PeerState {
@@ -72,9 +232,9 @@ impl Recovery {
         else {
             return;
         };
-        if !self.attempts.contains_key(peer) && self.attempts.len() >= MAX_PEERS {
+        if !self.attempts.contains_key(peer) && self.attempts.len() >= self.capacity {
             self.attempts.retain(|_, a| a.connected_before);
-            if self.attempts.len() >= MAX_PEERS {
+            if self.attempts.len() >= self.capacity {
                 return;
             }
         }
@@ -101,7 +261,7 @@ impl Recovery {
                 a.transport_ok = true;
                 a.auth_failed = false;
                 a.failures = 0;
-                self.failures.clear();
+                a.transport_failures.clear();
             }
             PeerLifecycle::Failed(_) => {
                 a.terminal = true;
@@ -109,22 +269,27 @@ impl Recovery {
                 a.failures = a.failures.saturating_add(1);
                 a.retry_at = now + reconnect_delay(a.failures, 0);
                 if a.transport_attempted && !a.transport_ok {
-                    if self.failures.len() == 3 {
-                        self.failures.pop_front();
+                    while a
+                        .transport_failures
+                        .front()
+                        .is_some_and(|at| now.saturating_sub(*at) > Duration::from_secs(90))
+                    {
+                        a.transport_failures.pop_front();
                     }
-                    self.failures.push_back(now);
+                    a.transport_failures.push_back(now);
                 }
             }
             PeerLifecycle::Disconnected => {
                 a.terminal = true;
                 a.retry_at = now + SAMPLE;
+                a.transport_failures.clear();
             }
             _ => {}
         }
     }
     pub fn retry_due(&mut self, peer: NodeId) -> bool {
         let now = self.started.elapsed();
-        if !self.attempts.contains_key(&peer) && self.attempts.len() >= MAX_PEERS {
+        if !self.attempts.contains_key(&peer) && self.attempts.len() >= self.capacity {
             return false;
         }
         let a = self.attempts.entry(peer).or_default();
@@ -137,7 +302,12 @@ impl Recovery {
     pub fn retry_refresh(&mut self) {
         self.pending_change = Some(RefreshReason::Retry);
     }
-    pub fn poll(&mut self, healthy: bool) -> Option<&'static str> {
+    pub fn auth_failed(&self, peer: NodeId) -> bool {
+        self.attempts
+            .get(&peer)
+            .is_some_and(|attempt| attempt.auth_failed)
+    }
+    pub fn poll(&mut self, healthy: bool) -> Option<RecoveryAction> {
         if self.last_tick.elapsed() < SAMPLE {
             return None;
         }
@@ -155,7 +325,7 @@ impl Recovery {
         gap: Duration,
         current: Option<BTreeSet<String>>,
         healthy: bool,
-    ) -> Option<&'static str> {
+    ) -> Option<RecoveryAction> {
         if gap >= Duration::from_secs(30) {
             self.pending_change = Some(RefreshReason::Wake);
         }
@@ -178,27 +348,64 @@ impl Recovery {
             self.candidate = None;
         }
         let now = self.started.elapsed();
-        self.failures
-            .retain(|t| now.saturating_sub(*t) <= Duration::from_secs(90));
+        for attempt in self.attempts.values_mut() {
+            attempt
+                .transport_failures
+                .retain(|at| now.saturating_sub(*at) <= Duration::from_secs(90));
+        }
+        let transport_failures = self
+            .attempts
+            .values()
+            .map(|attempt| attempt.transport_failures.len())
+            .sum::<usize>();
         // Interface enumeration is topology evidence, not liveness evidence.
         // Quinn's timeout/close determines when a path actually needs recovery.
         // Wake detection still forces new NAT mappings even with stale handles.
-        let reason = self
+        let refresh = self
             .pending_change
             .filter(|reason| reason.can_refresh(healthy))
             .map(RefreshReason::message)
             .or_else(|| {
-                (!healthy && self.failures.len() >= 3)
+                (!healthy && transport_failures >= 3)
                     .then_some("连续三次设备通道失败，刷新 UDP/STUN 候选")
             });
-        if reason.is_some()
+        if refresh.is_some()
             && (self.last_refresh == Duration::ZERO
                 || now.saturating_sub(self.last_refresh) >= REFRESH_COOLDOWN)
         {
             self.last_refresh = now.max(Duration::from_nanos(1));
             self.pending_change = None;
-            self.failures.clear();
-            return reason;
+            for attempt in self.attempts.values_mut() {
+                attempt.transport_failures.clear();
+            }
+            return refresh.map(RecoveryAction::Refresh);
+        }
+        if healthy {
+            let rotation = self
+                .attempts
+                .iter()
+                .filter(|(_, attempt)| {
+                    !attempt.auth_failed && attempt.transport_failures.len() >= 3
+                })
+                .filter(|(_, attempt)| {
+                    !attempt
+                        .last_rotation
+                        .is_some_and(|last| now.saturating_sub(last) < REFRESH_COOLDOWN)
+                })
+                .min_by_key(|(_, attempt)| {
+                    attempt
+                        .transport_failures
+                        .get(2)
+                        .copied()
+                        .unwrap_or(Duration::MAX)
+                })
+                .map(|(peer, _)| *peer);
+            if let Some(peer) = rotation {
+                let attempt = self.attempts.get_mut(&peer).expect("selected above");
+                attempt.last_rotation = Some(now);
+                attempt.transport_failures.clear();
+                return Some(RecoveryAction::Rotate(peer));
+            }
         }
         None
     }
@@ -219,6 +426,28 @@ mod tests {
     use super::*;
     fn addresses(s: &str) -> Option<BTreeSet<String>> {
         Some(BTreeSet::from([s.into()]))
+    }
+    fn peer_event(peer: NodeId, generation: u64, state: PeerLifecycle) -> SessionEvent {
+        SessionEvent::PeerState {
+            peer,
+            generation,
+            state,
+        }
+    }
+    fn transport_failure(r: &mut Recovery, peer: NodeId, generation: u64) {
+        r.event(&peer_event(peer, generation, PeerLifecycle::Authenticating));
+        r.event(&peer_event(
+            peer,
+            generation,
+            PeerLifecycle::Failed("no authenticated path".into()),
+        ));
+    }
+    fn connected(r: &mut Recovery, peer: NodeId, generation: u64) {
+        r.event(&peer_event(
+            peer,
+            generation,
+            PeerLifecycle::Connected(crate::node::core::remote_auth::RemoteAuthorization::BOTH),
+        ));
     }
     #[tokio::test(start_paused = true)]
     async fn wake_and_debounced_interfaces_refresh_with_cooldown() {
@@ -266,8 +495,12 @@ mod tests {
                     });
                 }
             }
-            assert!(r.sample(SAMPLE, None, true).is_none());
-            assert_eq!(r.sample(SAMPLE, None, false).is_some(), !auth);
+            assert_eq!(
+                r.sample(SAMPLE, None, false),
+                (!auth).then_some(RecoveryAction::Refresh(
+                    "连续三次设备通道失败，刷新 UDP/STUN 候选"
+                ))
+            );
             time::advance(Duration::from_secs(31)).await;
             assert_eq!(r.retry_due(peer), !auth);
             assert!(!r.retry_due(peer));
@@ -330,7 +563,7 @@ mod tests {
         assert!(r.sample(SAMPLE, addresses("en0:new"), true).is_none());
         assert_eq!(
             r.sample(SAMPLE, addresses("en0:new"), false),
-            Some(RefreshReason::Interfaces.message())
+            Some(RecoveryAction::Refresh(RefreshReason::Interfaces.message()))
         );
         assert!(r.sample(SAMPLE, addresses("en0:new"), false).is_none());
     }
@@ -357,8 +590,203 @@ mod tests {
             };
             assert_eq!(
                 r.sample(gap, addresses("new"), true),
-                Some(expected.message())
+                Some(RecoveryAction::Refresh(expected.message()))
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn healthy_peer_selects_only_the_failed_peer_for_additive_rotation() {
+        let mut r = Recovery::default();
+        let healthy = Identity::generate().node_id();
+        let failed = Identity::generate().node_id();
+        connected(&mut r, healthy, 1);
+        for generation in 1..=3 {
+            transport_failure(&mut r, failed, generation);
+        }
+        assert_eq!(
+            r.sample(SAMPLE, None, true),
+            Some(RecoveryAction::Rotate(failed))
+        );
+        assert!(r.sample(SAMPLE, None, true).is_none());
+        time::advance(Duration::from_secs(61)).await;
+        for generation in 4..=6 {
+            transport_failure(&mut r, failed, generation);
+        }
+        assert_eq!(
+            r.sample(SAMPLE, None, true),
+            Some(RecoveryAction::Rotate(failed))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn healthy_presence_never_turns_auth_failure_into_rotation() {
+        let mut r = Recovery::default();
+        let peer = Identity::generate().node_id();
+        for generation in 1..=3 {
+            r.event(&peer_event(
+                peer,
+                generation,
+                PeerLifecycle::RemoteAuthPending,
+            ));
+            r.event(&peer_event(
+                peer,
+                generation,
+                PeerLifecycle::Failed("bad password".into()),
+            ));
+        }
+        assert!(r.sample(SAMPLE, None, true).is_none());
+        assert!(r.auth_failed(peer));
+    }
+
+    #[test]
+    fn another_peer_connecting_does_not_clear_the_failed_peer_window() {
+        let mut r = Recovery::default();
+        let failed = Identity::generate().node_id();
+        let other = Identity::generate().node_id();
+        connected(&mut r, other, 1);
+        transport_failure(&mut r, failed, 1);
+        transport_failure(&mut r, failed, 2);
+        connected(&mut r, other, 2);
+        transport_failure(&mut r, failed, 3);
+        assert_eq!(
+            r.sample(SAMPLE, None, true),
+            Some(RecoveryAction::Rotate(failed))
+        );
+    }
+
+    #[test]
+    fn connecting_the_failed_peer_clears_only_that_peers_transport_window() {
+        let mut r = Recovery::default();
+        let first = Identity::generate().node_id();
+        let second = Identity::generate().node_id();
+        transport_failure(&mut r, first, 1);
+        transport_failure(&mut r, first, 2);
+        transport_failure(&mut r, second, 1);
+        transport_failure(&mut r, second, 2);
+        connected(&mut r, first, 3);
+        transport_failure(&mut r, first, 4);
+        transport_failure(&mut r, first, 5);
+        assert!(r.sample(SAMPLE, None, true).is_none());
+        transport_failure(&mut r, second, 3);
+        assert_eq!(
+            r.sample(SAMPLE, None, true),
+            Some(RecoveryAction::Rotate(second))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failures_older_than_ninety_seconds_do_not_count() {
+        let mut r = Recovery::default();
+        let peer = Identity::generate().node_id();
+        transport_failure(&mut r, peer, 1);
+        transport_failure(&mut r, peer, 2);
+        time::advance(Duration::from_secs(91)).await;
+        transport_failure(&mut r, peer, 3);
+        assert!(r.sample(SAMPLE, None, true).is_none());
+    }
+
+    #[test]
+    fn generation_fence_and_terminal_flag_ignore_stale_and_duplicate_failures() {
+        let mut r = Recovery::default();
+        let peer = Identity::generate().node_id();
+        r.event(&peer_event(peer, 2, PeerLifecycle::Authenticating));
+        r.event(&peer_event(peer, 1, PeerLifecycle::Failed("stale".into())));
+        for _ in 0..4 {
+            r.event(&peer_event(
+                peer,
+                2,
+                PeerLifecycle::Failed("duplicate".into()),
+            ));
+        }
+        assert_eq!(
+            r.attempts
+                .get(&peer)
+                .map(|attempt| attempt.transport_failures.len()),
+            Some(1)
+        );
+        assert!(r.sample(SAMPLE, None, true).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rotation_cooldown_is_per_peer_and_uses_the_full_sixty_seconds() {
+        let mut r = Recovery::default();
+        let peer = Identity::generate().node_id();
+        for generation in 1..=3 {
+            transport_failure(&mut r, peer, generation);
+        }
+        assert_eq!(
+            r.sample(SAMPLE, None, true),
+            Some(RecoveryAction::Rotate(peer))
+        );
+        for generation in 4..=6 {
+            transport_failure(&mut r, peer, generation);
+        }
+        time::advance(Duration::from_secs(59)).await;
+        assert!(r.sample(SAMPLE, None, true).is_none());
+        time::advance(Duration::from_secs(1)).await;
+        assert_eq!(
+            r.sample(SAMPLE, None, true),
+            Some(RecoveryAction::Rotate(peer))
+        );
+    }
+
+    #[test]
+    fn one_peers_rotation_does_not_delay_another_peers_rotation() {
+        let mut r = Recovery::default();
+        let first = Identity::generate().node_id();
+        let second = Identity::generate().node_id();
+        for generation in 1..=3 {
+            transport_failure(&mut r, first, generation);
+        }
+        assert_eq!(
+            r.sample(SAMPLE, None, true),
+            Some(RecoveryAction::Rotate(first))
+        );
+        for generation in 1..=3 {
+            transport_failure(&mut r, second, generation);
+        }
+        assert_eq!(
+            r.sample(SAMPLE, None, true),
+            Some(RecoveryAction::Rotate(second))
+        );
+    }
+
+    #[test]
+    fn rotation_history_is_bounded_by_the_attempt_registry() {
+        let mut r = Recovery::default();
+        for _ in 0..crate::node::core::network_state::DEFAULT_MAX_PEERS * 3 {
+            let peer = Identity::generate().node_id();
+            transport_failure(&mut r, peer, 1);
+        }
+        assert!(r.attempts.len() <= crate::node::core::network_state::DEFAULT_MAX_PEERS);
+        assert_eq!(
+            r.attempts
+                .values()
+                .filter(|attempt| attempt.last_rotation.is_some())
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn extended_recovery_capacity_is_instance_selected() {
+        let capacity = crate::node::core::network_state::MAX_PEER_CAPACITY;
+        let mut r = Recovery::new(capacity);
+        for _ in 0..capacity * 3 {
+            transport_failure(&mut r, Identity::generate().node_id(), 1);
+        }
+        assert_eq!(r.attempts.len(), capacity);
+        assert!(r.attempts.len() > crate::node::core::network_state::DEFAULT_MAX_PEERS);
+    }
+
+    #[test]
+    fn manual_disconnect_clears_pending_failures_and_never_rotates_that_peer() {
+        let mut r = Recovery::default();
+        let peer = Identity::generate().node_id();
+        transport_failure(&mut r, peer, 1);
+        transport_failure(&mut r, peer, 2);
+        r.event(&peer_event(peer, 3, PeerLifecycle::Disconnected));
+        assert!(r.sample(SAMPLE, None, true).is_none());
     }
 }

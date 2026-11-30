@@ -1,39 +1,13 @@
 //! Local, one-way identity grants. Display metadata never participates in authorization.
 use std::collections::HashSet;
 
-use serde::{Deserialize, Serialize};
-
 use crate::identity::NodeId;
 
 use crate::node::core::config::ConfigError;
 
 pub const MAX_TRUSTED_DEVICES: usize = 128;
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TrustedDevice {
-    pub node_id: String,
-    pub display_name: String,
-    pub last_short_id: Option<String>,
-    pub trusted_at: u64,
-    pub updated_at: u64,
-}
-
-impl TrustedDevice {
-    pub fn new(peer: NodeId, display_name: String, last_short_id: Option<String>) -> Self {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        Self {
-            node_id: peer.to_hex(),
-            display_name,
-            last_short_id,
-            trusted_at: now,
-            updated_at: now,
-        }
-    }
-}
+pub use veytrane_node::trusted_device::TrustedDevice;
 
 pub fn validate(devices: &[TrustedDevice]) -> Result<(), ConfigError> {
     if devices.len() > MAX_TRUSTED_DEVICES {
@@ -63,6 +37,13 @@ pub fn validate(devices: &[TrustedDevice]) -> Result<(), ConfigError> {
 
 pub fn contains(devices: &[TrustedDevice], peer: NodeId) -> bool {
     devices.iter().any(|device| device.node_id == peer.to_hex())
+}
+
+pub(crate) fn node_ids(devices: &[TrustedDevice]) -> HashSet<NodeId> {
+    devices
+        .iter()
+        .filter_map(|device| NodeId::from_hex(&device.node_id).ok())
+        .collect()
 }
 
 /// Gregorian date from Unix seconds (UTC); metadata only.

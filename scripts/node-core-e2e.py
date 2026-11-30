@@ -32,6 +32,16 @@ CASES = {
     "source-storage-network-signal-errors": ["two_process_pause_both_sides_and_storage_source_errors_reach_ui", "session_process_kill_either_endpoint_restart_requires_manual_continue", "three_process_passive_directory_collision_and_signal_restart", "permissions_failure_keeps_recovery_and_does_not_commit_receipt", "receiver_continue_reports_previously_detected_source_change"],
     "security-boundaries": ["paths_are_relative_portable_and_never_silently_rewritten", "source_symlink_and_normalization_or_case_collision_are_rejected", "malicious_manifest_path_trailing_bytes_and_bitmap_are_rejected", "oversized_length_header_fails_without_waiting_for_payload", "unexpected_authenticated_target_fails_before_connected"],
     "node-negotiation-rejection": ["unsupported_version_missing_security_capability_and_old_frames_are_rejected", "authenticated_non_node_peer_is_rejected_by_node_negotiation", "schema_only_speed_capability_does_not_enable_execution"],
+    "stream-registration-and-backpressure": [
+        "registered_dispatcher_only_creates_requested_stream_slots",
+        "duplicate_stream_registration_fails_before_starting_a_worker",
+        "registered_dispatcher_preserves_unregistered_unknown_and_cancelled_resets",
+        "legacy_disabled_routes_reject_streams_but_keep_channels_attached_until_drop",
+        "pending_header_slots_are_bounded_by_the_next_business_stream",
+        "slow_low_header_times_out_after_a_later_business_stream_opens_it",
+        "valid_stream_queue_is_bounded_per_kind_and_reuses_a_freed_slot",
+    ],
+    "tcp-authorization": ["service_stream_reuses_core_for_allowed_target_and_reports_whitelist_denial", "service_checks_latest_grant_after_delayed_open"],
     "speed-file-arbitration-and-cancel": ["speed_cancel_and_stale_uni_token_do_not_pollute_next_test_or_file_transfer", "speed_and_file_activity_exclude_each_other_without_silent_pause", "speed_simultaneous_requests_have_one_grant_and_one_busy"],
 }
 
@@ -50,14 +60,23 @@ def main():
         parser.error("output directory must be empty; old failure logs must be preserved")
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
     dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=repo))
-    command = ["cargo", "test", "--locked", "--offline", "--no-default-features", "--features", "node", "--lib", "node::core::", "--", "--nocapture", "--test-threads=4"]
+    cargo = ["cargo", "test", "--locked", "--offline", "--no-default-features"]
+    test_args = ["--", "--nocapture", "--test-threads=4"]
+    command = cargo + ["-p", "p2p_file", "--features", "node", "--lib", "node::core::"] + test_args
+    wire_command = cargo + ["-p", "veytrane-node", "--features", "remote-auth", "--lib"] + test_args
+    file_command = cargo + ["-p", "veytrane-files", "--features", "node-runtime", "--lib"] + test_args
+    tcp_command = cargo + ["-p", "veytrane-tcp", "--features", "node-runtime", "--lib"] + test_args
+    commands = (command, wire_command, file_command, tcp_command)
     started = datetime.datetime.now(datetime.timezone.utc).isoformat()
     begin = time.monotonic()
     log_file = output / "node-core.log"
     with log_file.open("w", encoding="utf-8") as log:
-        result = subprocess.run(command, cwd=repo, stdout=log, stderr=subprocess.STDOUT)
+        exit_code = 0
+        for invocation in commands:
+            result = subprocess.run(invocation, cwd=repo, stdout=log, stderr=subprocess.STDOUT)
+            exit_code = exit_code or result.returncode
     text = log_file.read_text(encoding="utf-8", errors="replace")
-    passed = set(re.findall(r"test (node::core::[\w:]+) \.\.\. ok", text))
+    passed = set(re.findall(r"test ([\w:]+) \.\.\. ok", text))
     proofs = []
     for line in text.splitlines():
         marker = "DESKTOP_E2E_PROOF "
@@ -77,14 +96,14 @@ def main():
     )
     for scenario, required in CASES.items():
         missing = [name for name in required if not any(p.endswith("::" + name) for p in passed)]
-        cases.append({"scenario": scenario, "result": "PASS" if not missing and result.returncode == 0 else "FAIL", "required_tests": required, "missing": missing, "evidence": "node-core.log"})
+        cases.append({"scenario": scenario, "result": "PASS" if not missing and exit_code == 0 else "FAIL", "required_tests": required, "missing": missing, "evidence": "node-core.log"})
     boundary = {p["detail"]["boundary"] for p in proofs if p["scenario"] == "publication-os-kill"}
     kills = {p["detail"]["killed"] for p in proofs if p["scenario"] == "session-os-kill-manual-continue"}
     pause = {p["detail"]["initiator"] for p in proofs if p["scenario"] == "process-pause-continue"}
     proof_complete = len(boundary) == 10 and kills == {"a", "b"} and pause == {"sender", "receiver", "simultaneous"}
-    ignored = re.search(r"test result: ok\. \d+ passed; 0 failed; 0 ignored", text) is not None
-    success = result.returncode == 0 and ignored and proof_complete and all(c["result"] == "PASS" for c in cases)
-    matrix = {"schema": "node-core-e2e/v1", "head_sha": head, "working_tree_dirty": dirty, "platform": platform.platform(), "architecture": platform.machine(), "started_utc": started, "elapsed_seconds": round(time.monotonic()-begin, 3), "command": command, "exit_code": result.returncode, "result": "PASS" if success else "FAIL", "cases": cases, "process_proofs": proofs, "proof_complete": proof_complete, "limits": ["Process actors execute production NodeSession, not GPUI window automation.", "StorageFull/PermissionDenied injection is modeled I/O; Unix chmod denial and Windows occupied-target denial are distinct actual platform tests.", "Controlled writer fairness is not a physical bandwidth threshold.", "Loopback/CI are not physical Win10/11, Apple Silicon interaction or dual NAT.", "Independent CLI tests and scripts/e2e.sh run separately after rebuild; this script does not claim them."]}
+    complete_runs = len(re.findall(r"test result: ok\. [1-9]\d* passed; 0 failed; 0 ignored", text)) == len(commands)
+    success = exit_code == 0 and complete_runs and proof_complete and all(c["result"] == "PASS" for c in cases)
+    matrix = {"schema": "node-core-e2e/v1", "head_sha": head, "working_tree_dirty": dirty, "platform": platform.platform(), "architecture": platform.machine(), "started_utc": started, "elapsed_seconds": round(time.monotonic()-begin, 3), "command": command, "wire_command": wire_command, "file_command": file_command, "tcp_command": tcp_command, "exit_code": exit_code, "result": "PASS" if success else "FAIL", "cases": cases, "process_proofs": proofs, "proof_complete": proof_complete, "limits": ["Process actors execute production NodeSession, not GPUI window automation.", "StorageFull/PermissionDenied injection is modeled I/O; Unix chmod denial and Windows occupied-target denial are distinct actual platform tests.", "Controlled writer fairness is not a physical bandwidth threshold.", "Loopback/CI are not physical Win10/11, Apple Silicon interaction or dual NAT.", "Independent CLI tests and scripts/e2e.sh run separately after rebuild; this script does not claim them."]}
     (output / "matrix.json").write_text(json.dumps(matrix, ensure_ascii=False, indent=2)+"\n", encoding="utf-8")
     print(json.dumps({"result": matrix["result"], "head_sha": head, "working_tree_dirty": dirty, "platform": matrix["platform"], "elapsed_seconds": matrix["elapsed_seconds"], "evidence": str(output), "cases": len(cases), "process_proofs": len(proofs)}, ensure_ascii=False))
     return 0 if success else 1

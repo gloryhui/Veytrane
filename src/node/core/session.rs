@@ -1,10 +1,13 @@
 //! Long-lived headless node network session. One task owns signaling events; Quinn owns all UDP reads.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU8, Ordering},
+};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -21,10 +24,12 @@ use crate::net::race::{ConnectionGuard, PreparedTransport};
 use crate::net::{
     AddressFamily, DesktopNetwork, DesktopNetworkConfig, NetworkPath, prepare_desktop_network,
 };
-#[cfg(test)]
+#[cfg(feature = "node-runtime")]
+use crate::transport::diagnostic as udp_diag;
+#[cfg(all(test, feature = "node"))]
 use crate::transport::handshake::handshake_initiator;
 use crate::transport::handshake::handshake_responder;
-#[cfg(test)]
+#[cfg(all(test, feature = "node"))]
 use crate::transport::quic::connect as quic_connect;
 use crate::transport::quic::{
     ACCEPT_FIRST_BI_STREAM_TIMEOUT, APPLICATION_HANDSHAKE_TIMEOUT, ChannelBinding,
@@ -35,16 +40,27 @@ use crate::discovery::short_id::ShortId;
 use crate::node::core::remote_auth::{
     AuthContext, RemoteAuthorization, RemoteVerifier, SecretPassword,
 };
+use veytrane_node::operation_id::TaskId;
 
 use crate::node::core::network_state::{
-    BeginPeerAttempt, MAX_PEERS, MAX_PENDING_PEERS, NetworkLifecycle, PeerLifecycle, PeerRegistry,
-    reconnect_delay, should_initiate_quic,
+    BeginPeerAttempt, DEFAULT_MAX_PEERS, MAX_PEER_CAPACITY, MAX_PENDING_PEERS, NetworkLifecycle,
+    PeerLifecycle, PeerRegistry, reconnect_delay, should_initiate_quic,
 };
+#[cfg(feature = "node-speed")]
+use crate::node::core::speed::SpeedService;
+#[cfg(feature = "agent-files")]
+use veytrane_files::command_jobs::{FileCommandJobs, PrepareError, SessionFileCommand};
+#[cfg(feature = "agent-files")]
+use veytrane_files::transfer::{FileCommand, FileCommandResult};
 
+pub(crate) mod business;
 mod direct;
 #[cfg(test)]
 mod direct_tests;
 mod recovery;
+#[cfg(test)]
+mod test_support;
+use business::{BusinessContext, BusinessHandler};
 
 const COMMAND_CAPACITY: usize = 64;
 const EVENT_CAPACITY: usize = 128;
@@ -60,12 +76,147 @@ const PEER_PUNCH_CONFIG: PunchConfig = PunchConfig {
     interval: Duration::from_millis(200),
     attempts: 30,
 };
+const RECOVERY_PUNCH_CONFIG: PunchConfig = PunchConfig {
+    interval: Duration::from_secs(1),
+    attempts: 10,
+};
+const ATTEMPT_PROBING: u8 = 0;
+const ATTEMPT_PUNCH_RECEIVED: u8 = 1;
+const ATTEMPT_TRANSPORT_STARTED: u8 = 2;
+const ATTEMPT_SUPERSEDED: u8 = 3;
+
+#[derive(Clone, Debug, Default)]
+struct AttemptProgress {
+    state: Arc<AtomicU8>,
+}
+
+impl AttemptProgress {
+    fn begin_transport(&self) -> bool {
+        self.state
+            .fetch_max(ATTEMPT_TRANSPORT_STARTED, Ordering::AcqRel)
+            != ATTEMPT_SUPERSEDED
+    }
+
+    fn receive_punch(&self) -> bool {
+        !matches!(
+            self.state.compare_exchange(
+                ATTEMPT_PROBING,
+                ATTEMPT_PUNCH_RECEIVED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ),
+            Err(ATTEMPT_SUPERSEDED)
+        )
+    }
+
+    fn try_supersede(&self) -> bool {
+        match self.state.compare_exchange(
+            ATTEMPT_PROBING,
+            ATTEMPT_SUPERSEDED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => true,
+            Err(ATTEMPT_PUNCH_RECEIVED) => self
+                .state
+                .compare_exchange(
+                    ATTEMPT_PUNCH_RECEIVED,
+                    ATTEMPT_SUPERSEDED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok(),
+            Err(_) => false,
+        }
+    }
+
+    fn try_retire_stalled_path(&self) -> bool {
+        self.state
+            .compare_exchange(
+                ATTEMPT_PROBING,
+                ATTEMPT_SUPERSEDED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+}
+
+fn newer_offer_can_supersede(
+    state: Option<&PeerLifecycle>,
+    current_token: PunchToken,
+    offered_token: PunchToken,
+    progress: &AttemptProgress,
+) -> bool {
+    current_token != offered_token
+        && matches!(
+            state,
+            Some(PeerLifecycle::Punching | PeerLifecycle::Authenticating)
+        )
+        && progress.try_supersede()
+}
+
+async fn wait_for_attempt_cancel(cancel: Option<&mut watch::Receiver<bool>>) {
+    if let Some(cancel) = cancel {
+        loop {
+            if *cancel.borrow_and_update() {
+                return;
+            }
+            if cancel.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+    std::future::pending().await
+}
+
+struct ActivePeerAttempt {
+    generation: u64,
+    token: PunchToken,
+    progress: AttemptProgress,
+    cancel: Option<watch::Sender<bool>>,
+    abort: tokio::task::AbortHandle,
+    join: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ActivePeerAttempt {
+    fn can_supersede(&self, state: Option<&PeerLifecycle>, offered: PunchToken) -> bool {
+        newer_offer_can_supersede(state, self.token, offered, &self.progress)
+    }
+
+    fn abort(&self) {
+        self.abort.abort();
+    }
+
+    async fn cancel_and_wait(self) {
+        if let Some(cancel) = &self.cancel {
+            cancel.send_replace(true);
+        } else {
+            self.abort.abort();
+        }
+        if let Some(join) = self.join {
+            let _ = join.await;
+        }
+    }
+}
+
+async fn abort_all_peer_attempts(attempts: &mut HashMap<NodeId, ActivePeerAttempt>) {
+    let attempts = std::mem::take(attempts);
+    for attempt in attempts.values() {
+        attempt.abort();
+    }
+    for attempt in attempts.into_values() {
+        if let Some(join) = attempt.join {
+            let _ = join.await;
+        }
+    }
+}
 
 fn is_current_signal_generation(current: u64, result_generation: u64) -> bool {
     current == result_generation
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct NodeSessionConfig {
     pub direct: crate::node::core::connectivity::DirectSettings,
     pub service_ids: HashMap<String, String>,
@@ -74,16 +225,21 @@ pub struct NodeSessionConfig {
     pub enable_files: bool,
     pub enable_speed: bool,
     pub enable_tcp: bool,
+    pub max_peers: usize,
     pub signal_server: String,
     pub signal_tls: Option<crate::discovery::signal_tls::SignalTlsClient>,
     pub remote_auth: Option<RemoteVerifier>,
     pub trusted_devices: Vec<crate::node::core::trusted_devices::TrustedDevice>,
+    #[cfg(test)]
     pub config_path: Option<std::path::PathBuf>,
     #[cfg(test)]
     pub test_outgoing_password: Option<SecretPassword>,
+    #[cfg(test)]
+    test_prepared_networks: TestPreparedNetworks,
     pub network: DesktopNetworkConfig,
     pub allowed_forward_targets: Vec<crate::node::core::config::AllowedForwardTarget>,
     pub tunnel_rules: Vec<crate::node::core::config::TunnelRule>,
+    #[cfg(all(test, feature = "agent-files"))]
     pub(crate) transfer: Option<crate::node::core::transfer::TransferService>,
 }
 
@@ -98,20 +254,56 @@ impl NodeSessionConfig {
             resources: Default::default(),
             trust_sources: HashMap::new(),
             enable_files: true,
-            enable_speed: true,
+            enable_speed: false,
             enable_tcp: true,
+            max_peers: DEFAULT_MAX_PEERS,
             signal_server: signal_server.into(),
             signal_tls: None,
             remote_auth: None,
             trusted_devices: Vec::new(),
+            #[cfg(test)]
             config_path: None,
             #[cfg(test)]
             test_outgoing_password: None,
+            #[cfg(test)]
+            test_prepared_networks: TestPreparedNetworks::default(),
             network: DesktopNetworkConfig::default(),
             allowed_forward_targets: Vec::new(),
             tunnel_rules: Vec::new(),
+            #[cfg(all(test, feature = "agent-files"))]
             transfer: None,
         }
+    }
+
+    pub fn with_peer_capacity(mut self, max_peers: usize) -> Self {
+        self.max_peers = max_peers;
+        self
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Default)]
+struct TestPreparedNetworks(Arc<std::sync::Mutex<VecDeque<DesktopNetwork>>>);
+
+#[cfg(test)]
+impl std::fmt::Debug for TestPreparedNetworks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TestPreparedNetworks")
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+impl TestPreparedNetworks {
+    #[cfg(feature = "node")]
+    fn new(networks: impl IntoIterator<Item = DesktopNetwork>) -> Self {
+        Self(Arc::new(std::sync::Mutex::new(
+            networks.into_iter().collect(),
+        )))
+    }
+
+    fn take(&self) -> Option<DesktopNetwork> {
+        self.0.lock().unwrap().pop_front()
     }
 }
 
@@ -153,6 +345,7 @@ pub enum SessionEvent {
         generation: u64,
         detail: String,
     },
+    #[cfg(test)]
     TrustedDevicesChanged(Vec<crate::node::core::trusted_devices::TrustedDevice>),
     Lifecycle(NetworkLifecycle),
     PeerState {
@@ -167,15 +360,20 @@ pub enum SessionEvent {
         peer: Option<NodeId>,
     },
     Diagnostic(String),
+    #[cfg(feature = "agent-files")]
     DirectoryPreview(crate::node::core::incremental::Preview),
-    DirectoryPreviewFailed(crate::node::core::task_model::TaskId),
+    #[cfg(feature = "agent-files")]
+    DirectoryPreviewFailed(TaskId),
+    #[cfg(feature = "agent-files")]
     SelectionQueued {
         peer: NodeId,
         count: usize,
     },
+    #[cfg(feature = "node-speed")]
     SpeedRequestEnded {
         peer: NodeId,
     },
+    #[cfg(feature = "node-speed")]
     SpeedPhaseCompleted {
         peer: NodeId,
         snapshot: crate::node::core::speed::SpeedSnapshot,
@@ -203,16 +401,21 @@ impl SessionEvents {
         sender: mpsc::Sender<SessionEvent>,
         shutdown: watch::Receiver<bool>,
         control: crate::node::core::control::ControlState,
+        max_peers: usize,
     ) -> Self {
         Self {
             sender,
             shutdown,
             control,
-            recovery: Default::default(),
+            recovery: Arc::new(std::sync::Mutex::new(recovery::Recovery::new(max_peers))),
         }
     }
 
     async fn send(&self, event: SessionEvent) -> bool {
+        self.send_with_negotiation(event, None).await
+    }
+
+    async fn send_with_negotiation(&self, event: SessionEvent, capabilities: Option<u64>) -> bool {
         let mut shutdown = self.shutdown.clone();
         if *shutdown.borrow() {
             return false;
@@ -225,7 +428,7 @@ impl SessionEvents {
                 Ok(permit) => {
                     let event = event.take().expect("event is sent only once");
                     self.recovery.lock().unwrap().event(&event);
-                    self.control.observe(&event);
+                    self.control.observe(&event, capabilities);
                     permit.send(event);
                     true
                 }
@@ -238,10 +441,105 @@ impl SessionEvents {
 #[derive(Clone)]
 pub struct NodeSessionHandle {
     pub(crate) control: crate::node::core::control::ControlState,
+    peer_capacity: usize,
+    #[cfg(feature = "node-speed")]
+    speed_available: bool,
     resources: watch::Sender<crate::node::core::authorization::ResourcePolicy>,
     commands: mpsc::Sender<SessionCommand>,
     allowed_forward_targets: watch::Sender<Vec<crate::node::core::config::AllowedForwardTarget>>,
     lifetime: Arc<SessionLifetime>,
+}
+
+#[cfg(all(feature = "agent-files", test))]
+#[derive(Clone, Copy)]
+pub(crate) struct FileCommands<'a> {
+    node: &'a NodeSessionHandle,
+}
+
+#[cfg(all(feature = "agent-files", test))]
+impl FileCommands<'_> {
+    pub(crate) fn send_paths(
+        &self,
+        peer: NodeId,
+        sources: Vec<std::path::PathBuf>,
+    ) -> std::result::Result<(), String> {
+        let sources =
+            veytrane_files::drop_send::normalize(sources).map_err(|error| error.to_string())?;
+        self.node
+            .enqueue_file_command(SessionFileCommand::Transfer(FileCommand::SendPaths {
+                peer,
+                sources,
+            }))
+    }
+
+    pub(crate) fn send_file(
+        &self,
+        peer: NodeId,
+        source: std::path::PathBuf,
+    ) -> std::result::Result<(), String> {
+        self.node
+            .enqueue_file_command(SessionFileCommand::Transfer(FileCommand::SendFile {
+                peer,
+                source,
+            }))
+    }
+
+    pub(crate) fn pause_task(&self, id: TaskId) -> std::result::Result<(), String> {
+        self.node
+            .enqueue_file_command(SessionFileCommand::Pause(id))
+    }
+
+    pub(crate) fn resume_task(&self, peer: NodeId, id: TaskId) -> std::result::Result<(), String> {
+        self.node
+            .enqueue_file_command(SessionFileCommand::Transfer(FileCommand::Resume {
+                peer,
+                task: id,
+            }))
+    }
+
+    pub(crate) fn preview_directory(
+        &self,
+        peer: NodeId,
+        source: std::path::PathBuf,
+    ) -> std::result::Result<TaskId, String> {
+        let request = TaskId::generate();
+        self.node
+            .enqueue_file_command(SessionFileCommand::Transfer(
+                FileCommand::PreviewDirectory {
+                    peer,
+                    source,
+                    request: request.clone(),
+                },
+            ))?;
+        Ok(request)
+    }
+
+    pub(crate) fn confirm_directory(
+        &self,
+        peer: NodeId,
+        id: TaskId,
+    ) -> std::result::Result<(), String> {
+        self.node.enqueue_file_command(SessionFileCommand::Transfer(
+            FileCommand::ConfirmDirectory { peer, request: id },
+        ))
+    }
+
+    pub(crate) fn cancel_directory_preview(&self, id: TaskId) -> std::result::Result<(), String> {
+        self.node
+            .enqueue_file_command(SessionFileCommand::CancelDirectoryPreview(id))
+    }
+
+    pub(crate) fn send_directory(
+        &self,
+        peer: NodeId,
+        source: std::path::PathBuf,
+    ) -> std::result::Result<(), String> {
+        self.node
+            .enqueue_file_command(SessionFileCommand::Transfer(FileCommand::SendDirectory {
+                peer,
+                source,
+            }))
+    }
 }
 
 struct SessionLifetime {
@@ -249,6 +547,27 @@ struct SessionLifetime {
     done: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
     thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
 }
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CommitOptions {
+    pub verified: Option<(NodeId, u64)>,
+    pub restart: bool,
+}
+
+pub(crate) struct SessionPolicy {
+    pub direct_peers: BTreeMap<String, Vec<SocketAddr>>,
+    pub remote_auth: Option<RemoteVerifier>,
+    pub trusted_devices: Vec<crate::node::core::trusted_devices::TrustedDevice>,
+    pub trust_sources: HashMap<NodeId, crate::node::core::authorization::TrustSource>,
+    pub resources: crate::node::core::authorization::ResourcePolicy,
+    pub services: Vec<veytrane_tcp::rules::AllowedForwardTarget>,
+}
+
+type WriteOutcome = veytrane_transport::atomic::WriteOutcome;
+type PersistResult = std::result::Result<WriteOutcome, String>;
+type PublishPolicy = Box<dyn FnOnce() + Send>;
+type PreparedPolicy = std::result::Result<(WriteOutcome, PublishPolicy), String>;
+type PersistPolicy = Box<dyn FnOnce() -> PreparedPolicy + Send>;
 
 impl Drop for SessionLifetime {
     fn drop(&mut self) {
@@ -268,6 +587,29 @@ impl Drop for SessionLifetime {
 }
 
 impl NodeSessionHandle {
+    #[cfg(feature = "agent-files")]
+    pub(crate) fn enqueue_file_command(
+        &self,
+        command: SessionFileCommand,
+    ) -> std::result::Result<(), String> {
+        let unavailable = command.unavailable();
+        let command = match command {
+            SessionFileCommand::Transfer(command) => SessionCommand::File(command),
+            SessionFileCommand::Pause(task) => SessionCommand::PauseTask(task),
+            SessionFileCommand::CancelDirectoryPreview(request) => {
+                SessionCommand::CancelDirectoryPreview(request)
+            }
+        };
+        self.commands
+            .try_send(command)
+            .map_err(|_| unavailable.into())
+    }
+
+    #[cfg(all(feature = "agent-files", test))]
+    pub(crate) fn file_commands(&self) -> FileCommands<'_> {
+        FileCommands { node: self }
+    }
+
     /// Internal listener demand; unlike an explicit user connect this does not
     /// clear manual disconnect fences or invent a credential.
     pub(crate) fn request_peer_connection(&self, peer: NodeId) -> std::result::Result<(), String> {
@@ -286,18 +628,18 @@ impl NodeSessionHandle {
             .map_err(|_| "会话已关闭".to_owned())?;
         result.await.map_err(|_| "会话已关闭".to_owned())?
     }
-    pub(crate) async fn commit_agent_policy(
+    pub(crate) async fn commit_policy(
         &self,
-        record: crate::node::core::settings::ConfigRecord,
-        path: std::path::PathBuf,
-        options: crate::node::core::settings::CommitOptions,
-    ) -> std::result::Result<crate::storage::atomic::WriteOutcome, String> {
+        policy: SessionPolicy,
+        options: CommitOptions,
+        persist: impl FnOnce() -> PreparedPolicy + Send + 'static,
+    ) -> PersistResult {
         let (done, result) = oneshot::channel();
         self.commands
-            .send(SessionCommand::CommitAgentPolicy {
-                record: Box::new(record),
-                path,
+            .send(SessionCommand::CommitPolicy {
+                policy: Box::new(policy),
                 options,
+                persist: Box::new(persist),
                 done,
             })
             .await
@@ -343,6 +685,9 @@ impl NodeSessionHandle {
     }
     pub fn resource_policy(&self) -> crate::node::core::authorization::ResourcePolicy {
         self.resources.borrow().clone()
+    }
+    pub fn peer_capacity(&self) -> usize {
+        self.peer_capacity
     }
     #[cfg(test)]
     pub fn connect_peer(&self, peer: NodeId) -> std::result::Result<(), String> {
@@ -402,6 +747,7 @@ impl NodeSessionHandle {
             })
             .map_err(|_| "短 ID 查询队列不可用".into())
     }
+    #[cfg(test)]
     pub async fn change_trusted_device(
         &self,
         change: TrustedDeviceChange,
@@ -508,97 +854,17 @@ impl NodeSessionHandle {
             .map_err(|_| "网络会话在停止规则前退出".to_owned())
     }
 
-    pub fn send_paths(
-        &self,
-        peer: NodeId,
-        sources: Vec<std::path::PathBuf>,
-    ) -> std::result::Result<(), String> {
-        let sources =
-            crate::node::core::drop_send::normalize(sources).map_err(|error| error.to_string())?;
-        self.commands
-            .try_send(SessionCommand::SendPaths { peer, sources })
-            .map_err(|_| "传输命令队列已满或会话已关闭；拖入项尚未提交".into())
-    }
-    #[allow(dead_code)] // T010 product controls call this tested backend command.
-    pub fn send_file(
-        &self,
-        peer: NodeId,
-        source: std::path::PathBuf,
-    ) -> std::result::Result<(), String> {
-        self.commands
-            .try_send(SessionCommand::SendFile { peer, source })
-            .map_err(|_| "传输命令队列已满或会话已关闭".into())
-    }
-    #[allow(dead_code)] // T010 product controls call this tested backend command.
-    pub fn pause_task(
-        &self,
-        id: crate::node::core::task_model::TaskId,
-    ) -> std::result::Result<(), String> {
-        self.commands
-            .try_send(SessionCommand::PauseTask(id))
-            .map_err(|_| "传输命令队列已满或会话已关闭".into())
-    }
-    #[allow(dead_code)] // T010 product controls call this tested backend command.
-    pub fn resume_task(
-        &self,
-        peer: NodeId,
-        id: crate::node::core::task_model::TaskId,
-    ) -> std::result::Result<(), String> {
-        self.commands
-            .try_send(SessionCommand::ResumeTask { peer, id })
-            .map_err(|_| "传输命令队列已满或会话已关闭".into())
-    }
-
-    #[allow(dead_code)] // T010 selection controls.
-    pub fn preview_directory(
-        &self,
-        peer: NodeId,
-        source: std::path::PathBuf,
-    ) -> std::result::Result<crate::node::core::task_model::TaskId, String> {
-        let request = crate::node::core::task_model::TaskId::generate();
-        self.commands
-            .try_send(SessionCommand::PreviewDirectory {
-                peer,
-                source,
-                request: request.clone(),
-            })
-            .map_err(|_| "目录预览命令队列已满或会话已关闭".to_owned())?;
-        Ok(request)
-    }
-    pub fn confirm_directory(
-        &self,
-        peer: NodeId,
-        id: crate::node::core::task_model::TaskId,
-    ) -> std::result::Result<(), String> {
-        self.commands
-            .try_send(SessionCommand::ConfirmDirectory { peer, id })
-            .map_err(|_| "目录确认命令队列已满或会话已关闭".into())
-    }
-    pub fn cancel_directory_preview(
-        &self,
-        id: crate::node::core::task_model::TaskId,
-    ) -> std::result::Result<(), String> {
-        self.commands
-            .try_send(SessionCommand::CancelDirectoryPreview(id))
-            .map_err(|_| "目录取消命令队列已满或会话已关闭".into())
-    }
-
-    pub fn send_directory(
-        &self,
-        peer: NodeId,
-        source: std::path::PathBuf,
-    ) -> std::result::Result<(), String> {
-        self.commands
-            .try_send(SessionCommand::SendDirectory { peer, source })
-            .map_err(|_| "传输命令队列已满或会话已关闭".into())
-    }
     #[allow(dead_code)] // T010 controls.
+    #[cfg(feature = "node-speed")]
     pub fn start_speed(
         &self,
         peer: NodeId,
         direction: crate::node::core::config::SpeedtestDirection,
         seconds: u16,
     ) -> std::result::Result<(), String> {
+        if !self.speed_available {
+            return Err("capability_disabled: 测速服务未启用".into());
+        }
         self.commands
             .try_send(SessionCommand::StartSpeed {
                 peer,
@@ -608,11 +874,11 @@ impl NodeSessionHandle {
             .map_err(|_| "测速命令队列已满或会话已关闭".into())
     }
     #[allow(dead_code)] // T010 controls.
-    pub fn cancel_speed(
-        &self,
-        peer: NodeId,
-        id: crate::node::core::task_model::TaskId,
-    ) -> std::result::Result<(), String> {
+    #[cfg(feature = "node-speed")]
+    pub fn cancel_speed(&self, peer: NodeId, id: TaskId) -> std::result::Result<(), String> {
+        if !self.speed_available {
+            return Err("capability_disabled: 测速服务未启用".into());
+        }
         self.commands
             .try_send(SessionCommand::CancelSpeed { peer, id })
             .map_err(|_| "测速命令队列已满或会话已关闭".into())
@@ -642,6 +908,7 @@ impl NodeSessionHandle {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone)]
 pub enum TrustedDeviceChange {
     Trust {
@@ -660,6 +927,7 @@ pub enum TrustedDeviceChange {
 
 /// Shell mutations use a live actor for runtime revocation, or the latest
 /// durable configuration after the command channel has closed. Trust is live-only.
+#[cfg(test)]
 pub async fn change_trusted_device(
     session: Option<&NodeSessionHandle>,
     path: &std::path::Path,
@@ -720,52 +988,31 @@ enum SessionCommand {
         candidates: Vec<Candidate>,
         token: PunchToken,
     },
+    #[cfg(test)]
     ChangeTrustedDevice {
         change: TrustedDeviceChange,
         done: oneshot::Sender<
             std::result::Result<Vec<crate::node::core::trusted_devices::TrustedDevice>, String>,
         >,
     },
+    #[cfg(feature = "node-speed")]
     StartSpeed {
         peer: NodeId,
         direction: crate::node::core::config::SpeedtestDirection,
         seconds: u16,
     },
+    #[cfg(feature = "node-speed")]
     CancelSpeed {
         peer: NodeId,
-        id: crate::node::core::task_model::TaskId,
+        id: TaskId,
     },
-    PreviewDirectory {
-        peer: NodeId,
-        source: std::path::PathBuf,
-        request: crate::node::core::task_model::TaskId,
-    },
-    ConfirmDirectory {
-        peer: NodeId,
-        id: crate::node::core::task_model::TaskId,
-    },
-    CancelDirectoryPreview(crate::node::core::task_model::TaskId),
-    SendPaths {
-        peer: NodeId,
-        sources: Vec<std::path::PathBuf>,
-    },
-    #[allow(dead_code)] // T010 selection controls.
-    SendDirectory {
-        peer: NodeId,
-        source: std::path::PathBuf,
-    },
+    #[cfg(feature = "agent-files")]
+    File(FileCommand),
+    #[cfg(feature = "agent-files")]
+    CancelDirectoryPreview(TaskId),
     #[allow(dead_code)] // T010 product controls.
-    SendFile {
-        peer: NodeId,
-        source: std::path::PathBuf,
-    },
-    #[allow(dead_code)] // T010 product controls.
-    PauseTask(crate::node::core::task_model::TaskId),
-    #[allow(dead_code)] // T010 product controls.
-    ResumeTask {
-        peer: NodeId,
-        id: crate::node::core::task_model::TaskId,
-    },
+    #[cfg(feature = "agent-files")]
+    PauseTask(TaskId),
     ConnectPeer(NodeId),
     ConnectTrusted(NodeId),
     ConnectAuthenticated {
@@ -799,48 +1046,49 @@ enum SessionCommand {
             std::result::Result<watch::Receiver<Option<quinn::Connection>>, String>,
         >,
     },
-    CommitAgentPolicy {
-        record: Box<crate::node::core::settings::ConfigRecord>,
-        path: std::path::PathBuf,
-        options: crate::node::core::settings::CommitOptions,
-        done: oneshot::Sender<std::result::Result<crate::storage::atomic::WriteOutcome, String>>,
+    CommitPolicy {
+        policy: Box<SessionPolicy>,
+        options: CommitOptions,
+        persist: PersistPolicy,
+        done: oneshot::Sender<PersistResult>,
     },
     UpdateTunnelSettings {
         tunnel_rules: Vec<crate::node::core::config::TunnelRule>,
     },
-    #[cfg(test)]
+    #[cfg(all(test, feature = "node"))]
     TestNetworkLoss(NodeId, oneshot::Sender<()>),
-    #[cfg(test)]
+    #[cfg(all(test, feature = "node"))]
     InspectDeferred(NodeId, oneshot::Sender<Option<PunchToken>>),
-    #[cfg(test)]
+    #[cfg(all(test, feature = "node"))]
     Inspect(oneshot::Sender<HashMap<NodeId, (u64, quinn::Connection)>>),
 }
 
 impl SessionCommand {
     fn required_capability(&self) -> u64 {
         match self {
-            Self::StartSpeed { .. } => crate::node::core::protocol::CAP_SPEED_EXECUTION,
-            Self::PreviewDirectory { .. }
-            | Self::ConfirmDirectory { .. }
-            | Self::SendDirectory { .. } => crate::node::core::protocol::CAP_DIRECTORY_TRANSFER,
-            _ => crate::node::core::protocol::CAP_FILE_TRANSFER,
+            #[cfg(feature = "node-speed")]
+            Self::StartSpeed { .. } => veytrane_node::capability::CAP_SPEED_EXECUTION,
+            #[cfg(feature = "agent-files")]
+            Self::File(command) => command.required_capability(),
+            _ => 0,
         }
     }
-    fn preview_request(&self) -> Option<crate::node::core::task_model::TaskId> {
+    #[cfg_attr(not(feature = "agent-files"), allow(dead_code))]
+    fn preview_request(&self) -> Option<&TaskId> {
+        #[cfg(feature = "agent-files")]
         match self {
-            Self::PreviewDirectory { request, .. } => Some(request.clone()),
+            Self::File(command) => command.preview_request(),
             _ => None,
         }
+        #[cfg(not(feature = "agent-files"))]
+        None
     }
     fn business_peer(&self) -> Option<NodeId> {
         match self {
-            Self::PreviewDirectory { peer, .. }
-            | Self::ConfirmDirectory { peer, .. }
-            | Self::SendPaths { peer, .. }
-            | Self::SendFile { peer, .. }
-            | Self::SendDirectory { peer, .. }
-            | Self::ResumeTask { peer, .. }
-            | Self::StartSpeed { peer, .. } => Some(*peer),
+            #[cfg(feature = "agent-files")]
+            Self::File(command) => Some(command.peer()),
+            #[cfg(feature = "node-speed")]
+            Self::StartSpeed { peer, .. } => Some(*peer),
             _ => None,
         }
     }
@@ -848,6 +1096,7 @@ impl SessionCommand {
 
 enum SessionInput {
     DirectIdentified {
+        route: NetworkRoute,
         peer: NodeId,
         prepared: PreparedTransport,
         permit: tokio::sync::OwnedSemaphorePermit,
@@ -857,10 +1106,15 @@ enum SessionInput {
         generation: u64,
         transport: usize,
     },
-    Incoming(AddressFamily, Box<quinn::Incoming>),
+    Incoming(NetworkRoute, AddressFamily, Box<quinn::Incoming>),
+    RotationPrepared {
+        peer: NodeId,
+        request: RotationRequest,
+        result: std::result::Result<DesktopNetwork, Error>,
+    },
     SignalConnected {
         generation: u64,
-        result: Result<SignalingClient>,
+        result: Result<Box<SignalingClient>>,
     },
     PeerPath {
         peer: NodeId,
@@ -873,6 +1127,7 @@ enum SessionInput {
         state: PeerLifecycle,
     },
     PeerConnected {
+        route: Option<NetworkRoute>,
         peer: NodeId,
         generation: u64,
         capabilities: u64,
@@ -890,7 +1145,70 @@ enum SessionInput {
         generation: u64,
         detail: String,
         network_interruption: bool,
+        recovery_started: Option<time::Instant>,
     },
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RotationRequest {
+    Maintenance(u64),
+    PathLoss(u64),
+}
+
+fn recovery_socket_config(
+    network: &DesktopNetworkConfig,
+    relay: Option<String>,
+) -> Option<DesktopNetworkConfig> {
+    let mut preparation = network.clone();
+    preparation.relay_server = relay;
+    if preparation.local_port != 0 {
+        if preparation.advertise_only || !preparation.advertise.is_empty() {
+            return None;
+        }
+        preparation.local_port = 0;
+    }
+    Some(preparation)
+}
+
+fn recovery_preparation_invalidated(command: &SessionCommand, peer: NodeId) -> bool {
+    match command {
+        SessionCommand::DisconnectPeer { peer: changed, .. }
+        | SessionCommand::ConnectAuthenticated { peer: changed, .. }
+        | SessionCommand::ConnectAddress { peer: changed, .. }
+        | SessionCommand::ConnectTrusted(changed) => *changed == peer,
+        #[cfg(test)]
+        SessionCommand::ChangeTrustedDevice {
+            change: TrustedDeviceChange::Revoke { peer: changed },
+            ..
+        } => *changed == peer,
+        SessionCommand::ResourcePolicy { policy, .. } => policy.for_peer(peer).disabled,
+        SessionCommand::CommitPolicy { .. }
+        | SessionCommand::UpdateRemoteAuth { .. }
+        | SessionCommand::RefreshNetwork(_)
+        | SessionCommand::ReconfigureNetwork { .. } => true,
+        _ => false,
+    }
+}
+
+type NetworkRoute = u64;
+
+struct RecoveryNetwork {
+    route: NetworkRoute,
+    network: DesktopNetwork,
+    accept_tasks: JoinSet<()>,
+    keepalives: Vec<tokio::task::AbortHandle>,
+}
+
+impl RecoveryNetwork {
+    async fn shutdown(mut self) {
+        for task in self.keepalives.drain(..) {
+            task.abort();
+        }
+        self.accept_tasks.abort_all();
+        while self.accept_tasks.join_next().await.is_some() {}
+        self.network.close();
+        let _ = time::timeout(Duration::from_secs(3), self.network.wait_idle()).await;
+    }
 }
 
 // A lookup alone must preserve a live connection. A matching fresh probe is
@@ -898,10 +1216,27 @@ enum SessionInput {
 // use Quinn's existing dispatcher, never a second UDP receive owner.
 struct ReconnectProbe {
     generation: u64,
+    network: NetworkRoute,
     candidates: Vec<Candidate>,
     token: PunchToken,
     receivers: Vec<crate::transport::quic::PunchProbeReceiver>,
     deadline: Pin<Box<Sleep>>,
+}
+
+fn network_for_route<'a>(
+    route: NetworkRoute,
+    current: NetworkRoute,
+    network: &'a DesktopNetwork,
+    recovery: &'a HashMap<NodeId, RecoveryNetwork>,
+) -> Option<&'a DesktopNetwork> {
+    if route == current {
+        Some(network)
+    } else {
+        recovery
+            .values()
+            .find(|recovery| recovery.route == route)
+            .map(|recovery| &recovery.network)
+    }
 }
 fn poll_reconnect_probes(
     probes: &mut HashMap<NodeId, VecDeque<ReconnectProbe>>,
@@ -930,11 +1265,59 @@ struct RunningTunnel {
 type TunnelTaskResult = (String, std::result::Result<(), String>);
 type TunnelTaskJoin = Option<std::result::Result<TunnelTaskResult, tokio::task::JoinError>>;
 
-/// Start a dedicated Tokio runtime so GPUI's UI thread never performs network work.
-pub fn spawn(
+#[cfg(all(test, feature = "node-speed"))]
+fn default_test_speed() -> SpeedService {
+    let (changed, _) = watch::channel(0);
+    let activity = crate::node::core::activity::Activity::new(changed.clone());
+    SpeedService::new(
+        activity,
+        changed,
+        crate::node::core::frame_budget::FrameBudget::default(),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn spawn_for_test(
     identity: Identity,
     config: NodeSessionConfig,
 ) -> std::io::Result<(NodeSessionHandle, mpsc::Receiver<SessionEvent>)> {
+    #[cfg(feature = "node-speed")]
+    let speed = config.enable_speed.then(|| {
+        #[cfg(feature = "agent-files")]
+        if let Some(service) = config.transfer.as_ref() {
+            let (activity, changed, frame_budget) = service.shared_parts();
+            return SpeedService::new(activity, changed, frame_budget);
+        }
+        default_test_speed()
+    });
+    #[cfg(feature = "node-speed")]
+    {
+        test_support::spawn(identity, config, speed)
+    }
+    #[cfg(not(feature = "node-speed"))]
+    {
+        test_support::spawn(identity, config)
+    }
+}
+
+pub(crate) struct SessionServices<B> {
+    #[cfg(feature = "node-speed")]
+    pub speed: Option<SpeedService>,
+    #[cfg(feature = "agent-files")]
+    pub files: Option<crate::node::core::transfer::TransferService>,
+    pub business: Arc<B>,
+    pub tcp_streams: Arc<veytrane_tcp::ForwardStreamOwner>,
+}
+
+/// Start the assembled session on its dedicated Tokio runtime.
+pub(crate) fn spawn<B>(
+    identity: Identity,
+    config: NodeSessionConfig,
+    services: SessionServices<B>,
+) -> std::io::Result<(NodeSessionHandle, mpsc::Receiver<SessionEvent>)>
+where
+    B: BusinessHandler,
+{
     if config.service_ids.len() > 512 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -950,6 +1333,18 @@ pub fn spawn(
         .resources
         .validate()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    if config.max_peers == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "节点容量必须大于零",
+        ));
+    }
+    if config.max_peers > MAX_PEER_CAPACITY {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "节点容量超出支持上限",
+        ));
+    }
     if config.trust_sources.len() > 128 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -958,8 +1353,29 @@ pub fn spawn(
     }
     crate::node::core::trusted_devices::validate(&config.trusted_devices)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let control =
-        crate::node::core::control::ControlState::new(identity.node_id(), config.transfer.clone());
+    #[cfg(feature = "node-speed")]
+    if config.enable_speed && services.speed.is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "测速服务未装配",
+        ));
+    }
+    #[cfg(not(feature = "node-speed"))]
+    if config.enable_speed {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "capability_disabled: 当前构建未包含测速服务",
+        ));
+    }
+    let max_peers = config.max_peers;
+    #[cfg(feature = "node-speed")]
+    let services = SessionServices {
+        speed: services.speed.filter(|_| config.enable_speed),
+        ..services
+    };
+    #[cfg(feature = "node-speed")]
+    let speed_available = services.speed.is_some();
+    let control = crate::node::core::control::ControlState::new(identity.node_id(), max_peers);
     control.set_trust_sources(&config.trust_sources);
     let runtime_control = control.clone();
     let (resources, _) = watch::channel(config.resources.clone());
@@ -983,20 +1399,28 @@ pub fn spawn(
             match runtime {
                 Ok(runtime) => {
                     runtime.block_on(async move {
-                        let transfer = config.transfer.clone();
+                        #[cfg(feature = "agent-files")]
+                        let transfer = services.files.clone();
                         run_session(
                             identity,
                             config,
-                            session_command_tx,
-                            command_rx,
-                            SessionPolicies {
+                            services,
+                            SessionChannels {
+                                command_tx: session_command_tx,
+                                commands: command_rx,
                                 targets: runtime_allowed_targets,
                                 resources: runtime_resources,
+                                shutdown: stopped,
+                                events: SessionEvents::new(
+                                    event_tx.clone(),
+                                    event_shutdown,
+                                    runtime_control,
+                                    max_peers,
+                                ),
                             },
-                            stopped,
-                            SessionEvents::new(event_tx.clone(), event_shutdown, runtime_control),
                         )
                         .await;
+                        #[cfg(feature = "agent-files")]
                         if let Some(transfer) = transfer {
                             let _ = transfer.interrupt_all().await;
                         }
@@ -1016,6 +1440,9 @@ pub fn spawn(
     Ok((
         NodeSessionHandle {
             control,
+            peer_capacity: max_peers,
+            #[cfg(feature = "node-speed")]
+            speed_available,
             resources,
             commands: command_tx,
             allowed_forward_targets,
@@ -1029,24 +1456,38 @@ pub fn spawn(
     ))
 }
 
-struct SessionPolicies {
+struct SessionChannels {
+    command_tx: mpsc::Sender<SessionCommand>,
+    commands: mpsc::Receiver<SessionCommand>,
     targets: watch::Sender<Vec<crate::node::core::config::AllowedForwardTarget>>,
     resources: watch::Sender<crate::node::core::authorization::ResourcePolicy>,
+    shutdown: watch::Receiver<bool>,
+    events: SessionEvents,
 }
 
-async fn run_session(
+async fn run_session<B>(
     identity: Identity,
     config: NodeSessionConfig,
-    command_tx: mpsc::Sender<SessionCommand>,
-    mut commands: mpsc::Receiver<SessionCommand>,
-    policies: SessionPolicies,
-    mut shutdown: watch::Receiver<bool>,
-    events: SessionEvents,
-) {
-    let SessionPolicies {
+    services: SessionServices<B>,
+    channels: SessionChannels,
+) where
+    B: BusinessHandler,
+{
+    #[cfg(feature = "node-speed")]
+    let speed_service = services.speed;
+    #[cfg(feature = "agent-files")]
+    let files = services.files;
+    let business = services.business;
+    let forward_streams = services.tcp_streams;
+    let SessionChannels {
+        command_tx,
+        mut commands,
         targets: allowed_forward_targets,
         resources: resource_policy,
-    } = policies;
+        mut shutdown,
+        events,
+    } = channels;
+    let max_peers = config.max_peers;
     let _ = events
         .send(SessionEvent::SignalSecurity {
             tls: config.signal_tls.is_some(),
@@ -1070,7 +1511,13 @@ async fn run_session(
         preparation.stun_servers.clear();
         preparation.relay_server = None;
     }
-    let prepared = if unconfigured && !config.direct.enabled {
+    #[cfg(test)]
+    let test_network = config.test_prepared_networks.take();
+    #[cfg(not(test))]
+    let test_network = Option::<DesktopNetwork>::None;
+    let prepared = if let Some(prepared) = test_network {
+        Ok(prepared)
+    } else if unconfigured && !config.direct.enabled {
         Ok(crate::net::DesktopNetwork {
             relay: None,
             paths: Vec::new(),
@@ -1110,10 +1557,17 @@ async fn run_session(
         services: config.service_ids.clone(),
     };
     let service_queries = Arc::new(Semaphore::new(16));
-    let forward_streams = Arc::new(crate::tunnel::ForwardStreamOwner::new(256));
+    #[cfg(feature = "agent-files")]
+    let files_enabled = files.is_some() && config.enable_files;
+    #[cfg(not(feature = "agent-files"))]
+    let files_enabled = false;
+    #[cfg(feature = "node-speed")]
+    let speed_enabled = speed_service.is_some();
+    #[cfg(not(feature = "node-speed"))]
+    let speed_enabled = false;
     let local_capabilities = crate::node::core::wire::capabilities(
-        config.transfer.is_some() && config.enable_files,
-        config.transfer.is_some() && config.enable_speed,
+        files_enabled,
+        speed_enabled,
         config.enable_tcp,
     );
     let mut nearby = crate::node::core::connectivity::NearbyCache::new(identity.node_id());
@@ -1147,7 +1601,7 @@ async fn run_session(
     let mut remote_verifier = config.remote_auth.clone();
     let auth_context = AuthContext::default();
     let mut trusted_devices = config.trusted_devices.clone();
-    auth_context.set_trusted(&trusted_devices);
+    auth_context.set_trusted(crate::node::core::trusted_devices::node_ids(&trusted_devices));
     let mut authorizations: HashMap<
         NodeId,
         (
@@ -1164,6 +1618,15 @@ async fn run_session(
     let local_node = identity.node_id();
     let (mut input_tx, mut inputs) = mpsc::channel(SESSION_INPUT_CAPACITY);
     let mut session_tasks = JoinSet::new();
+    let mut primary_accept_tasks = JoinSet::new();
+    let mut current_network_id = 1u64;
+    let mut next_network_id = 2u64;
+    let mut recovery_networks: HashMap<NodeId, RecoveryNetwork> = HashMap::new();
+    let mut rotation_preparing: Option<(NodeId, u64)> = None;
+    let mut rotation_request = 0u64;
+    let recovery_preparations = Arc::new(Semaphore::new(MAX_PENDING_PEERS));
+    let mut fast_recoveries = HashMap::<NodeId, (u64, time::Instant)>::new();
+    let mut recovery_timings = HashMap::<NodeId, time::Instant>::new();
     let _ = events
         .send(SessionEvent::NetworkPaths(network.diagnostics.join("; ")))
         .await;
@@ -1178,22 +1641,29 @@ async fn run_session(
         let endpoint = path.endpoint.clone();
         let family = path.family;
         let accept_inputs = input_tx.clone();
-        session_tasks.spawn(async move {
-            accept_incoming_loop(endpoint, family, accept_inputs).await;
+        primary_accept_tasks.spawn(async move {
+            accept_incoming_loop(current_network_id, endpoint, family, accept_inputs).await;
         });
     }
-    let mut mapping_keepalives = start_mapping_keepalives(&network, &mut session_tasks);
+    let mut mapping_keepalives = start_mapping_keepalives(&network, &mut primary_accept_tasks);
 
     let semaphore = Arc::new(Semaphore::new(MAX_PENDING_PEERS));
     let mut peer_tasks = JoinSet::new();
-    let mut peer_attempts: HashMap<NodeId, (PunchToken, tokio::task::AbortHandle)> = HashMap::new();
+    let mut peer_attempts: HashMap<NodeId, ActivePeerAttempt> = HashMap::new();
     let mut deferred_candidates: HashMap<NodeId, (Vec<Candidate>, PunchToken)> = HashMap::new();
     let mut tunnel_tasks: JoinSet<TunnelTaskResult> = JoinSet::new();
-    let selection_workers = Arc::new(Semaphore::new(3));
-    let selection_jobs = Arc::new(Semaphore::new(64));
-    let continuation_jobs = Arc::new(Semaphore::new(3));
-    let mut queue_changes = config.transfer.as_ref().map(|service| service.subscribe());
-    let mut peers = PeerRegistry::default();
+    #[cfg(feature = "agent-files")]
+    let file_jobs = FileCommandJobs::default();
+    let mut queue_changes: Option<watch::Receiver<u64>>;
+    #[cfg(feature = "agent-files")]
+    {
+        queue_changes = files.as_ref().map(|service| service.subscribe());
+    }
+    #[cfg(not(feature = "agent-files"))]
+    {
+        queue_changes = None;
+    }
+    let mut peers = PeerRegistry::new(max_peers);
     let mut connections: HashMap<NodeId, (u64, quinn::Connection)> = HashMap::new();
     let mut reconnect_probes: HashMap<NodeId, VecDeque<ReconnectProbe>> = HashMap::new();
     let mut peer_capabilities: HashMap<NodeId, u64> = HashMap::new();
@@ -1222,7 +1692,11 @@ async fn run_session(
     let mut forced_tunnel_errors: HashMap<String, String> = HashMap::new();
     // Candidate sets are bound to the same peer generation as authenticated connections.
     let mut peer_candidates: HashMap<NodeId, (u64, Vec<Candidate>)> = HashMap::new();
-    let mut pending_inbound: HashMap<(NodeId, u64), mpsc::Sender<quinn::Incoming>> = HashMap::new();
+    let mut fresh_lookup_peers = HashSet::new();
+    let mut attempt_routes: HashMap<(NodeId, u64), NetworkRoute> = HashMap::new();
+    let mut connection_routes: HashMap<NodeId, NetworkRoute> = HashMap::new();
+    let mut pending_inbound: HashMap<(NodeId, u64), mpsc::Sender<(NetworkRoute, quinn::Incoming)>> =
+        HashMap::new();
     let mut queued_lookups: VecDeque<(NodeId, u64)> = VecDeque::new();
     let mut signal: Option<SignalingClient> = None;
     let mut active_relay_server = config.network.relay_server.clone();
@@ -1234,7 +1708,7 @@ async fn run_session(
     let mut reconnect_attempt = 0u32;
     let mut session_shutdown = false;
     let mut maintenance = time::interval(Duration::from_secs(1));
-    #[cfg(test)]
+    #[cfg(all(test, feature = "node"))]
     let mut test_network_losses = HashSet::new();
 
     start_signal_connect(
@@ -1279,6 +1753,7 @@ async fn run_session(
             Signal(Result<SignalMessage>),
             Input(Option<SessionInput>),
             Retry,
+            Rotate(NodeId),
             ReconnectProbe(NodeId, usize, bool),
             Maintenance,
             Discovery(std::result::Result<mdns_sd::ServiceEvent, String>),
@@ -1376,13 +1851,20 @@ async fn run_session(
             let healthy = connections
                 .values()
                 .any(|(_, c)| c.close_reason().is_none());
-            let reason = if signal_server.trim().is_empty() && !config.direct.enabled {
+            let action = if signal_server.trim().is_empty() && !config.direct.enabled {
                 None
             } else {
-                events.recovery.lock().unwrap().poll(healthy)
+                events
+                    .recovery
+                    .lock()
+                    .unwrap()
+                    .poll(healthy || !fast_recoveries.is_empty())
             };
-            reason.map_or(wake, |reason| {
-                Wake::Command(Some(SessionCommand::RefreshNetwork(reason)))
+            action.map_or(wake, |action| match action {
+                recovery::RecoveryAction::Refresh(reason) => {
+                    Wake::Command(Some(SessionCommand::RefreshNetwork(reason)))
+                }
+                recovery::RecoveryAction::Rotate(peer) => Wake::Rotate(peer),
             })
         } else {
             wake
@@ -1399,6 +1881,15 @@ async fn run_session(
             })),
             wake => wake,
         };
+        if let (Some((peer, _)), Wake::Command(Some(command))) = (rotation_preparing, &wake)
+            && recovery_preparation_invalidated(command, peer)
+        {
+            rotation_preparing = None;
+        }
+        if let Wake::Command(Some(command)) = &wake {
+            fast_recoveries.retain(|peer, _| !recovery_preparation_invalidated(command, *peer));
+            recovery_timings.retain(|peer, _| !recovery_preparation_invalidated(command, *peer));
+        }
         if let Wake::Command(Some(command)) = &wake
             && let Some(peer) = command.business_peer()
             && !peer_capabilities.get(&peer).is_some_and(|caps| {
@@ -1408,11 +1899,13 @@ async fn run_session(
             let _ = events
                 .send(SessionEvent::Diagnostic("对端未启用此节点业务能力".into()))
                 .await;
+            #[cfg(feature = "agent-files")]
             if let Some(request) = command.preview_request() {
                 let _ = events
-                    .send(SessionEvent::DirectoryPreviewFailed(request))
+                    .send(SessionEvent::DirectoryPreviewFailed(request.clone()))
                     .await;
             }
+            #[cfg(feature = "node-speed")]
             if matches!(command, SessionCommand::StartSpeed { .. }) {
                 let _ = events.send(SessionEvent::SpeedRequestEnded { peer }).await;
             }
@@ -1434,23 +1927,25 @@ async fn run_session(
                     "远程访问尚未授权；请先连接设备并完成密码认证".into(),
                 ))
                 .await;
+            #[cfg(feature = "agent-files")]
             if let Some(request) = command.preview_request() {
                 let _ = events
-                    .send(SessionEvent::DirectoryPreviewFailed(request))
+                    .send(SessionEvent::DirectoryPreviewFailed(request.clone()))
                     .await;
             }
+            #[cfg(feature = "node-speed")]
             if matches!(command, SessionCommand::StartSpeed { .. }) {
                 let _ = events.send(SessionEvent::SpeedRequestEnded { peer }).await;
             }
             continue;
         }
         match wake {
-            #[cfg(test)]
+            #[cfg(all(test, feature = "node"))]
             Wake::Command(Some(SessionCommand::TestNetworkLoss(peer, done))) => {
                 if let Some(generation) = peers.generation(peer) {
                     test_network_losses.insert((peer, generation));
                 }
-                if let Some(service) = config.transfer.clone() {
+                if let Some(service) = files.clone() {
                     service.network_lost(peer);
                     peer_tasks.spawn(async move {
                         let _ = service.settle_network_loss(peer).await;
@@ -1458,22 +1953,22 @@ async fn run_session(
                 }
                 let _ = done.send(());
             }
-            #[cfg(test)]
+            #[cfg(all(test, feature = "node"))]
             Wake::Command(Some(SessionCommand::InspectDeferred(peer, reply))) => {
                 let _ = reply.send(deferred_candidates.get(&peer).map(|(_, token)| *token));
             }
-            #[cfg(test)]
+            #[cfg(all(test, feature = "node"))]
             Wake::Command(Some(SessionCommand::Inspect(reply))) => {
                 let _ = reply.send(connections.clone());
             }
             Wake::Command(Some(SessionCommand::ConnectionUpdates { peer, done })) => {
-                if peer_connection_updates.len() >= MAX_PEERS
+                if peer_connection_updates.len() >= max_peers
                     && !peer_connection_updates.contains_key(&peer)
                 {
                     peer_connection_updates.retain(|_, sender| sender.receiver_count() > 0);
                 }
                 if peer == local_node
-                    || (peer_connection_updates.len() >= MAX_PEERS
+                    || (peer_connection_updates.len() >= max_peers
                         && !peer_connection_updates.contains_key(&peer))
                 {
                     let _ = done.send(Err("转发对端超出上限或指向本机".into()));
@@ -1485,7 +1980,7 @@ async fn run_session(
                     && !resource_policy.borrow().for_peer(peer).disabled
                     && peer_capabilities
                         .get(&peer)
-                        .is_some_and(|c| c & crate::node::core::protocol::CAP_TCP_TUNNEL != 0);
+                        .is_some_and(|c| c & veytrane_node::capability::CAP_TCP_TUNNEL != 0);
                 let current = connections
                     .get(&peer)
                     .filter(|(_, c)| authorized && c.close_reason().is_none())
@@ -1496,18 +1991,12 @@ async fn run_session(
                 sender.send_replace(current);
                 let _ = done.send(Ok(sender.subscribe()));
             }
-            Wake::Command(Some(SessionCommand::CommitAgentPolicy {
-                record,
-                path,
+            Wake::Command(Some(SessionCommand::CommitPolicy {
+                policy,
                 options,
+                persist,
                 done,
             })) => {
-                // Bind preparation belongs to Agent. This actor is the single
-                // authorization publisher and persists before exposing grants.
-                if let Err(error) = record.validate() {
-                    let _ = done.send(Err(error.to_string()));
-                    continue;
-                }
                 if let Some((peer, generation)) = options.verified {
                     let valid = connections
                         .get(&peer)
@@ -1520,27 +2009,18 @@ async fn run_session(
                         continue;
                     }
                 }
-                if let Some(service) = &config.transfer
-                    && service.receive_root_path() != record.settings.receive_root
-                    && let Err(error) = crate::node::core::config::validate_receive_directory(
-                        &record.settings.receive_root,
-                    )
-                {
-                    let _ = done.send(Err(error.to_string()));
-                    continue;
-                }
-                let outcome = match crate::storage::atomic::write_json(&path, &record) {
+                let (outcome, publish) = match persist() {
                     Ok(outcome) => outcome,
                     Err(error) => {
-                        let _ = done.send(Err(error.to_string()));
+                        let _ = done.send(Err(error));
                         continue;
                     }
                 };
-                if configured_direct_routes != record.settings.direct.peers {
+                if configured_direct_routes != policy.direct_peers {
                     for peer in configured_direct_routes.keys() {
                         direct_routes.remove(peer);
                     }
-                    configured_direct_routes = record.settings.direct.peers.clone();
+                    configured_direct_routes = policy.direct_peers;
                     // Persisted routes take priority over bounded ephemeral hints.
                     while direct_routes
                         .keys()
@@ -1560,28 +2040,25 @@ async fn run_session(
                     }
                     direct_routes.extend(configured_direct_routes.clone());
                 }
-                let password_changed = remote_verifier != record.settings.remote_auth;
+                let password_changed = remote_verifier != policy.remote_auth;
                 let previous = resource_policy.borrow().clone();
                 let old_trusted = trusted_devices.clone();
-                trusted_devices = record.settings.trusted_devices.clone();
-                remote_verifier = record.settings.remote_auth.clone();
-                auth_context.set_trusted(&trusted_devices);
-                resource_policy.send_replace(record.settings.resources.clone());
-                allowed_forward_targets.send_replace(record.settings.services.clone());
-                let sources = record
-                    .settings
-                    .trust_sources
-                    .iter()
-                    .filter_map(|(id, source)| NodeId::from_hex(id).ok().map(|id| (id, *source)))
-                    .collect();
-                events.control.set_trust_sources(&sources);
+                trusted_devices = policy.trusted_devices;
+                remote_verifier = policy.remote_auth;
+                auth_context.set_trusted(crate::node::core::trusted_devices::node_ids(
+                    &trusted_devices,
+                ));
+                resource_policy.send_replace(policy.resources.clone());
+                allowed_forward_targets.send_replace(policy.services);
+                events.control.set_trust_sources(&policy.trust_sources);
                 let revoke = connections
                     .keys()
                     .chain(peer_attempts.keys())
+                    .chain(recovery_networks.keys())
                     .copied()
                     .filter(|peer| {
                         let old = previous.for_peer(*peer);
-                        let next = record.settings.resources.for_peer(*peer);
+                        let next = policy.resources.for_peer(*peer);
                         password_changed
                             || options.restart
                             || next.disabled
@@ -1605,10 +2082,12 @@ async fn run_session(
                     credential_retries.remove(&peer);
                     deferred_candidates.remove(&peer);
                     peer_candidates.remove(&peer);
+                    fresh_lookup_peers.remove(&peer);
+                    attempt_routes.retain(|(id, _), _| *id != peer);
                     reconnect_probes.remove(&peer);
                     pending_inbound.retain(|(id, _), _| *id != peer);
                     queued_lookups.retain(|(id, _)| *id != peer);
-                    if let Some((_, attempt)) = peer_attempts.remove(&peer) {
+                    if let Some(attempt) = peer_attempts.remove(&peer) {
                         attempt.abort();
                     }
                     if let Some((_, _, rights)) = authorizations.get(&peer) {
@@ -1617,25 +2096,23 @@ async fn run_session(
                     if let Some((_, connection)) = connections.get(&peer) {
                         connection.close(3u32.into(), b"node policy revoked");
                     }
+                    fresh_lookup_peers.remove(&peer);
+                    if let Some(generation) = peers.generation(peer)
+                        && peers.transition(peer, generation, PeerLifecycle::Disconnected)
+                    {
+                        emit_peer_state(&events, peer, generation, PeerLifecycle::Disconnected)
+                            .await;
+                    }
+
                     if let Some(sender) = peer_connection_updates.get(&peer) {
                         sender.send_replace(None);
                     }
-                    if let Some(service) = &config.transfer {
+                    #[cfg(feature = "agent-files")]
+                    if let Some(service) = &files {
                         service.cancel_peer_recovery(peer);
                     }
                 }
-                if let Some(service) = &config.transfer {
-                    // Values have already been validated before persistence.
-                    if service.receive_root_path() != record.settings.receive_root {
-                        service.set_receive_root(record.settings.receive_root.clone());
-                    }
-                    service.set_auto_resume(record.settings.auto_resume);
-                    let _ = service.set_send_limit(record.settings.send_concurrency);
-                    let _ = service.set_file_limits(record.settings.file_limits);
-                    let _ = service
-                        .receive_space
-                        .set_safety_mib(record.settings.receive_safety_mib);
-                }
+                publish();
                 if options.restart {
                     session_shutdown = true;
                 }
@@ -1688,19 +2165,22 @@ async fn run_session(
                 }
                 manually_disconnected.insert(peer);
                 credentials.remove(&peer);
+                fresh_lookup_peers.remove(&peer);
                 credential_retries.remove(&peer);
                 deferred_candidates.remove(&peer);
                 peer_candidates.remove(&peer);
                 reconnect_probes.remove(&peer);
                 pending_inbound.retain(|(id, _), _| *id != peer);
                 queued_lookups.retain(|(id, _)| *id != peer);
-                if let Some((_, attempt)) = peer_attempts.remove(&peer) {
+                if let Some(attempt) = peer_attempts.remove(&peer) {
                     attempt.abort();
                 }
+                attempt_routes.retain(|(id, _), _| *id != peer);
                 if let Some((_, _, rights)) = authorizations.remove(&peer) {
                     rights.send_replace(RemoteAuthorization::default());
                 }
                 if let Some((_, connection)) = connections.remove(&peer) {
+                    connection_routes.remove(&peer);
                     connection.close(3u32.into(), b"explicit peer disconnect");
                 }
                 peer_capabilities.remove(&peer);
@@ -1714,7 +2194,8 @@ async fn run_session(
                         running.shutdown.send_replace(true);
                     }
                 }
-                let result = if let Some(service) = &config.transfer {
+                #[cfg(feature = "agent-files")]
+                let result = if let Some(service) = &files {
                     service.cancel_peer_recovery(peer);
                     service
                         .revoke_authorization(peer, RemoteAuthorization::default())
@@ -1723,6 +2204,12 @@ async fn run_session(
                 } else {
                     Ok(())
                 };
+                #[cfg(not(feature = "agent-files"))]
+                let result: std::result::Result<(), String> = Ok(());
+                #[cfg(feature = "node-speed")]
+                if let Some(service) = &speed_service {
+                    service.revoke_authorization(peer, RemoteAuthorization::default());
+                }
                 if let Some(generation) = peers.generation(peer) {
                     peers.transition(peer, generation, PeerLifecycle::Disconnected);
                     emit_peer_state(&events, peer, generation, PeerLifecycle::Disconnected).await;
@@ -1735,27 +2222,40 @@ async fn run_session(
                 let disabled = connections
                     .keys()
                     .chain(peer_attempts.keys())
+                    .chain(recovery_networks.keys())
                     .copied()
                     .filter(|peer| resource_policy.borrow().for_peer(*peer).disabled)
                     .collect::<HashSet<_>>();
                 for peer in disabled {
+                    fresh_lookup_peers.remove(&peer);
                     credentials.remove(&peer);
                     credential_retries.remove(&peer);
-                    if let Some((_, attempt)) = peer_attempts.remove(&peer) {
+                    if let Some(attempt) = peer_attempts.remove(&peer) {
                         attempt.abort();
                     }
+                    attempt_routes.retain(|(id, _), _| *id != peer);
                     if let Some((_, _, rights)) = authorizations.get(&peer) {
                         rights.send_replace(RemoteAuthorization::default());
                     }
                     if let Some((_, connection)) = connections.get(&peer) {
                         connection.close(3u32.into(), b"peer disabled");
                     }
-                    if let Some(service) = &config.transfer {
+                    fresh_lookup_peers.remove(&peer);
+                    if let Some(generation) = peers.generation(peer)
+                        && peers.transition(peer, generation, PeerLifecycle::Disconnected)
+                    {
+                        emit_peer_state(&events, peer, generation, PeerLifecycle::Disconnected)
+                            .await;
+                    }
+
+                    #[cfg(feature = "agent-files")]
+                    if let Some(service) = &files {
                         service.cancel_peer_recovery(peer);
                     }
                 }
                 let _ = done.send(());
             }
+            #[cfg(test)]
             Wake::Command(Some(SessionCommand::ChangeTrustedDevice { change, done })) => {
                 let verified_trust = match &change {
                     TrustedDeviceChange::Trust { peer, .. } => Some(*peer),
@@ -1842,16 +2342,26 @@ async fn run_session(
                         // Strong revocation invalidates password and trust grants alike.
                         credentials.remove(&peer);
                         credential_retries.remove(&peer);
-                        if let Some((_, attempt)) = peer_attempts.remove(&peer) {
+                        if let Some(attempt) = peer_attempts.remove(&peer) {
                             attempt.abort();
                         }
+                        attempt_routes.retain(|(id, _), _| *id != peer);
                         if let Some((_, _, rights)) = authorizations.get(&peer) {
                             rights.send_replace(RemoteAuthorization::default());
                         }
                         if let Some((_, connection)) = connections.get(&peer) {
                             connection.close(3u32.into(), b"device trust revoked");
                         }
-                        if let Some(service) = &config.transfer {
+                        fresh_lookup_peers.remove(&peer);
+                        if let Some(generation) = peers.generation(peer)
+                            && peers.transition(peer, generation, PeerLifecycle::Disconnected)
+                        {
+                            emit_peer_state(&events, peer, generation, PeerLifecycle::Disconnected)
+                                .await;
+                        }
+
+                        #[cfg(feature = "agent-files")]
+                        if let Some(service) = &files {
                             service.cancel_peer_recovery(peer);
                         }
                     }
@@ -1864,7 +2374,7 @@ async fn run_session(
                                 crate::node::core::trusted_devices::contains(devices, *peer)
                         });
                     }
-                    auth_context.set_trusted(devices);
+                    auth_context.set_trusted(crate::node::core::trusted_devices::node_ids(devices));
                     for (peer, (generation, _, rights)) in &authorizations {
                         let authorization = *rights.borrow();
                         if peers.transition(
@@ -1916,7 +2426,12 @@ async fn run_session(
                     PeerLifecycle::Connected(authorization),
                 )
                 .await;
-                if let Some(service) = &config.transfer
+                #[cfg(feature = "node-speed")]
+                if let Some(service) = &speed_service {
+                    service.revoke_authorization(peer, authorization);
+                }
+                #[cfg(feature = "agent-files")]
+                if let Some(service) = &files
                     && let Err(error) = service.revoke_authorization(peer, authorization).await
                 {
                     let _ = events
@@ -1930,7 +2445,7 @@ async fn run_session(
                         updates.send_replace(
                             connections.get(&peer).map(|(_, c)| c.clone()).filter(|_| {
                                 peer_capabilities.get(&peer).is_some_and(|c| {
-                                    c & crate::node::core::protocol::CAP_TCP_TUNNEL != 0
+                                    c & veytrane_node::capability::CAP_TCP_TUNNEL != 0
                                 })
                             }),
                         );
@@ -1987,12 +2502,13 @@ async fn run_session(
             Wake::Command(None) => {
                 session_shutdown = true;
             }
+            #[cfg(feature = "node-speed")]
             Wake::Command(Some(SessionCommand::StartSpeed {
                 peer,
                 direction,
                 seconds,
             })) => {
-                if let Some(service) = config.transfer.clone() {
+                if let Some(service) = speed_service.clone() {
                     let live = authorizations[&peer].2.live();
                     let events = events.clone();
                     peer_tasks.spawn(async move {
@@ -2001,9 +2517,9 @@ async fn run_session(
                                 match direction {
                                     crate::node::core::config::SpeedtestDirection::Both => {
                                         match service
-                                            .start_speed(
+                                            .start(
                                                 peer,
-                                                crate::node::core::protocol::SpeedDirection::Upload,
+                                                veytrane_speed::control::SpeedDirection::Upload,
                                                 seconds,
                                             )
                                             .await
@@ -2016,9 +2532,9 @@ async fn run_session(
                                                     })
                                                     .await;
                                                 let download = service
-                                                    .start_speed(
+                                                    .start(
                                                         peer,
-                                                        crate::node::core::protocol::SpeedDirection::Download,
+                                                        veytrane_speed::control::SpeedDirection::Download,
                                                         seconds,
                                                     )
                                                     .await;
@@ -2039,17 +2555,17 @@ async fn run_session(
                                     | crate::node::core::config::SpeedtestDirection::Download => {
                                         let wire_direction = match direction {
                                             crate::node::core::config::SpeedtestDirection::Upload => {
-                                                crate::node::core::protocol::SpeedDirection::Upload
+                                                veytrane_speed::control::SpeedDirection::Upload
                                             }
                                             crate::node::core::config::SpeedtestDirection::Download => {
-                                                crate::node::core::protocol::SpeedDirection::Download
+                                                veytrane_speed::control::SpeedDirection::Download
                                             }
                                             crate::node::core::config::SpeedtestDirection::Both => {
                                                 unreachable!()
                                             }
                                         };
                                         let result = service
-                                            .start_speed(peer, wire_direction, seconds)
+                                            .start(peer, wire_direction, seconds)
                                             .await;
                                         if let Ok(snapshot) = &result {
                                             let _ = events
@@ -2073,17 +2589,19 @@ async fn run_session(
                     });
                 }
             }
+            #[cfg(feature = "node-speed")]
             Wake::Command(Some(SessionCommand::CancelSpeed { peer, id })) => {
-                if let Some(service) = config.transfer.as_ref()
-                    && let Err(error) = service.cancel_speed(peer, &id)
+                if let Some(service) = &speed_service
+                    && let Err(error) = service.cancel(peer, &id)
                 {
                     let _ = events
                         .send(SessionEvent::Diagnostic(error.to_string()))
                         .await;
                 }
             }
+            #[cfg(feature = "agent-files")]
             Wake::Command(Some(SessionCommand::PauseTask(id))) => {
-                if let Some(service) = &config.transfer
+                if let Some(service) = &files
                     && let Err(error) = service.pause_task(id).await
                 {
                     let _ = events
@@ -2091,30 +2609,17 @@ async fn run_session(
                         .await;
                 }
             }
+            #[cfg(feature = "agent-files")]
             Wake::Command(Some(SessionCommand::CancelDirectoryPreview(id))) => {
-                if let Some(service) = &config.transfer {
+                if let Some(service) = &files {
                     service.cancel_preview(&id);
                 }
             }
-            Wake::Command(Some(
-                command @ (SessionCommand::PreviewDirectory { .. }
-                | SessionCommand::ConfirmDirectory { .. }
-                | SessionCommand::SendPaths { .. }
-                | SessionCommand::SendFile { .. }
-                | SessionCommand::SendDirectory { .. }
-                | SessionCommand::ResumeTask { .. }),
-            )) => {
-                let peer = match &command {
-                    SessionCommand::PreviewDirectory { peer, .. }
-                    | SessionCommand::ConfirmDirectory { peer, .. }
-                    | SessionCommand::SendPaths { peer, .. }
-                    | SessionCommand::SendFile { peer, .. }
-                    | SessionCommand::SendDirectory { peer, .. }
-                    | SessionCommand::ResumeTask { peer, .. } => *peer,
-                    _ => unreachable!(),
-                };
-                let preview_request = command.preview_request();
-                let Some(service) = config.transfer.clone() else {
+            #[cfg(feature = "agent-files")]
+            Wake::Command(Some(SessionCommand::File(command))) => {
+                let peer = command.peer();
+                let preview_request = command.preview_request().cloned();
+                let Some(service) = files.clone() else {
                     let _ = events
                         .send(SessionEvent::Diagnostic("任务存储尚未就绪".into()))
                         .await;
@@ -2139,164 +2644,59 @@ async fn run_session(
                 let connection = connections
                     .get(&peer)
                     .map(|(_, connection)| connection.clone());
-                let job_pool = if matches!(&command, SessionCommand::ResumeTask { .. }) {
-                    continuation_jobs.clone()
-                } else {
-                    selection_jobs.clone()
-                };
-                let Ok(permit) = job_pool.try_acquire_owned() else {
-                    let _ = events
-                        .send(SessionEvent::Diagnostic(
-                            "文件命令排队已达上限，请稍后重试".into(),
-                        ))
-                        .await;
-                    if let Some(request) = &preview_request {
+                let prepared = match file_jobs.prepare(service, command) {
+                    Ok(prepared) => prepared,
+                    Err(error @ PrepareError::QueueFull) => {
                         let _ = events
-                            .send(SessionEvent::DirectoryPreviewFailed(request.clone()))
+                            .send(SessionEvent::Diagnostic(error.to_string()))
                             .await;
-                    }
-                    continue;
-                };
-                if let Some(request) = &preview_request
-                    && let Err(error) = service.begin_preview(peer, request.clone())
-                {
-                    let _ = events
-                        .send(SessionEvent::DirectoryPreviewFailed(request.clone()))
-                        .await;
-                    let _ = events
-                        .send(SessionEvent::Diagnostic(error.to_string()))
-                        .await;
-                    continue;
-                }
-                let live = authorizations[&peer].2.live();
-                let selection_workers = selection_workers.clone();
-                let events = events.clone();
-                peer_tasks.spawn(async move {
-                    let _permit = permit;
-                    let result = live
-                        .guard(false, async {
-                            match command {
-                                SessionCommand::PreviewDirectory {
-                                    source, request, ..
-                                } => {
-                                    let _worker = selection_workers
-                                        .clone()
-                                        .acquire_owned()
-                                        .await
-                                        .map_err(|_| {
-                                        crate::node::core::transfer_files::failure("扫描任务已关闭")
-                                    })?;
-                                    let connection = connection.ok_or_else(|| {
-                                        crate::node::core::transfer_files::failure(
-                                            "请先连接并授权对端",
-                                        )
-                                    })?;
-                                    let preview = service
-                                        .preview_directory_request(
-                                            &connection,
-                                            peer,
-                                            source,
-                                            request,
-                                        )
-                                        .await?;
-                                    let _ =
-                                        events.send(SessionEvent::DirectoryPreview(preview)).await;
-                                    Ok(())
-                                }
-                                SessionCommand::ConfirmDirectory { id, .. } => {
-                                    let connection = connection.ok_or_else(|| {
-                                        crate::node::core::transfer_files::failure(
-                                            "请先连接并授权对端",
-                                        )
-                                    })?;
-                                    let ids =
-                                        service.confirm_directory(&connection, peer, id).await?;
-                                    let _ = events
-                                        .send(SessionEvent::SelectionQueued {
-                                            peer,
-                                            count: ids.len(),
-                                        })
-                                        .await;
-                                    Ok(())
-                                }
-                                SessionCommand::SendPaths { sources, .. } => {
-                                    let _worker = selection_workers
-                                        .clone()
-                                        .acquire_owned()
-                                        .await
-                                        .map_err(|_| {
-                                        crate::node::core::transfer_files::failure("扫描任务已关闭")
-                                    })?;
-                                    let ids = service.select_paths(peer, sources).await?;
-                                    let _ = events
-                                        .send(SessionEvent::SelectionQueued {
-                                            peer,
-                                            count: ids.len(),
-                                        })
-                                        .await;
-                                    Ok(())
-                                }
-                                SessionCommand::SendFile { source, .. } => {
-                                    let _worker = selection_workers
-                                        .clone()
-                                        .acquire_owned()
-                                        .await
-                                        .map_err(|_| {
-                                        crate::node::core::transfer_files::failure("扫描任务已关闭")
-                                    })?;
-                                    service.select_file(peer, source).await?;
-                                    let _ = events
-                                        .send(SessionEvent::SelectionQueued { peer, count: 1 })
-                                        .await;
-                                    Ok(())
-                                }
-                                SessionCommand::SendDirectory { source, .. } => {
-                                    let _worker = selection_workers
-                                        .clone()
-                                        .acquire_owned()
-                                        .await
-                                        .map_err(|_| {
-                                        crate::node::core::transfer_files::failure("扫描任务已关闭")
-                                    })?;
-                                    let ids = service.select_directory(peer, source).await?;
-                                    let _ = events
-                                        .send(SessionEvent::SelectionQueued {
-                                            peer,
-                                            count: ids.len(),
-                                        })
-                                        .await;
-                                    Ok(())
-                                }
-                                SessionCommand::ResumeTask { id, .. } => {
-                                    let record = service.task(id.clone()).await?;
-                                    if record.direction()
-                                        == crate::node::core::task_model::TaskDirection::Send
-                                    {
-                                        service.enqueue_tasks(peer, vec![id]).await
-                                    } else {
-                                        let connection = connection.ok_or_else(|| {
-                                            crate::node::core::transfer_files::failure(
-                                                "请先连接任务绑定的对端",
-                                            )
-                                        })?;
-                                        service.resume(&connection, peer, id).await
-                                    }
-                                }
-                                _ => unreachable!(),
-                            }
-                        })
-                        .await;
-                    if let Err(error) = result {
                         if let Some(request) = preview_request {
-                            service.cancel_preview(&request);
                             let _ = events
                                 .send(SessionEvent::DirectoryPreviewFailed(request))
                                 .await;
                         }
-                        let _ = events
-                            .send(SessionEvent::Diagnostic(error.to_string()))
-                            .await;
+                        continue;
                     }
+                    Err(PrepareError::BeginPreview { request, message }) => {
+                        let _ = events
+                            .send(SessionEvent::DirectoryPreviewFailed(request))
+                            .await;
+                        let _ = events.send(SessionEvent::Diagnostic(message)).await;
+                        continue;
+                    }
+                };
+                let live = authorizations[&peer].2.live();
+                let events = events.clone();
+                peer_tasks.spawn(async move {
+                    prepared
+                        .run(live, connection, |result| {
+                            let events = events.clone();
+                            let preview_request = preview_request.clone();
+                            async move {
+                                match result {
+                                    Ok(FileCommandResult::Preview(preview)) => {
+                                        let _ = events
+                                            .send(SessionEvent::DirectoryPreview(preview))
+                                            .await;
+                                    }
+                                    Ok(FileCommandResult::SelectionQueued(count)) => {
+                                        let _ = events
+                                            .send(SessionEvent::SelectionQueued { peer, count })
+                                            .await;
+                                    }
+                                    Ok(FileCommandResult::Resumed) => {}
+                                    Err(error) => {
+                                        if let Some(request) = preview_request {
+                                            let _ = events
+                                                .send(SessionEvent::DirectoryPreviewFailed(request))
+                                                .await;
+                                        }
+                                        let _ = events.send(SessionEvent::Diagnostic(error)).await;
+                                    }
+                                }
+                            }
+                        })
+                        .await;
                 });
             }
             Wake::Command(Some(SessionCommand::ConnectAddress {
@@ -2325,13 +2725,11 @@ async fn run_session(
                 let _ = done.send(result);
             }
             Wake::Command(Some(SessionCommand::ConnectAuthenticated { peer, password })) => {
-                if requested_peers.len() < MAX_PEERS {
+                if requested_peers.len() < max_peers {
                     requested_peers.insert(peer);
                 }
                 manually_disconnected.remove(&peer);
-                if credentials.len() >= crate::node::core::network_state::MAX_PEERS
-                    && !credentials.contains_key(&peer)
-                {
+                if credentials.len() >= max_peers && !credentials.contains_key(&peer) {
                     let _ = events
                         .send(SessionEvent::Diagnostic(
                             "连接凭据数量已达上限，请重启会话后重试".into(),
@@ -2352,7 +2750,8 @@ async fn run_session(
                                     .get(&peer)
                                     .is_some_and(|(_, c)| c.close_reason().is_none()))
                     });
-                if !same_credential && let Some(service) = &config.transfer {
+                #[cfg(feature = "agent-files")]
+                if !same_credential && let Some(service) = &files {
                     service.cancel_peer_recovery(peer);
                 }
                 credentials.insert(peer, password);
@@ -2372,13 +2771,15 @@ async fn run_session(
                     if network.relay.is_some() {
                         deferred_candidates.remove(&peer);
                     }
-                    if let Some((_, attempt)) = peer_attempts.remove(&peer) {
+                    if let Some(attempt) = peer_attempts.remove(&peer) {
                         attempt.abort();
                     }
+                    attempt_routes.retain(|(id, _), _| *id != peer);
                     reconnect_probes.remove(&peer);
                     // Explicit credentials upgrade rights on a fresh transport; never copy
                     // the previous generation's authorization into a new exchange.
                     if let Some((generation, connection)) = connections.remove(&peer) {
+                        connection_routes.remove(&peer);
                         if let Some((_, _, rights)) = authorizations.remove(&peer) {
                             rights.send_replace(RemoteAuthorization::default());
                         }
@@ -2390,7 +2791,8 @@ async fn run_session(
                         );
                         connection.close(0u32.into(), b"new explicit remote credential");
                         peer_capabilities.remove(&peer);
-                        if let Some(service) = config.transfer.as_ref() {
+                        #[cfg(feature = "agent-files")]
+                        if let Some(service) = files.as_ref() {
                             service.set_peer_flow_support(peer, false);
                         }
                         if let Some(updates) = peer_connection_updates.get(&peer) {
@@ -2435,7 +2837,7 @@ async fn run_session(
                     .await;
             }
             Wake::Command(Some(SessionCommand::ConnectTrusted(peer))) => {
-                if requested_peers.len() < MAX_PEERS {
+                if requested_peers.len() < max_peers {
                     requested_peers.insert(peer);
                 }
                 manually_disconnected.remove(&peer);
@@ -2468,14 +2870,15 @@ async fn run_session(
                         emit_peer_state(&events, peer, generation, PeerLifecycle::PeerPending)
                             .await;
                         emit_lifecycle(&events, NetworkLifecycle::PeerPending { peer }).await;
-                        let addresses = if config.direct.enabled {
-                            direct_routes
-                                .get(&peer.to_hex())
-                                .cloned()
-                                .unwrap_or_else(|| nearby.addresses(peer))
-                        } else {
-                            Vec::new()
-                        };
+                        let addresses =
+                            if config.direct.enabled && !fresh_lookup_peers.contains(&peer) {
+                                direct_routes
+                                    .get(&peer.to_hex())
+                                    .cloned()
+                                    .unwrap_or_else(|| nearby.addresses(peer))
+                            } else {
+                                Vec::new()
+                            };
                         if !addresses.is_empty() {
                             match direct_slots.clone().try_acquire_owned() {
                                 Ok(permit) => {
@@ -2503,7 +2906,20 @@ async fn run_session(
                                         permit,
                                     );
                                     let abort = peer_tasks.spawn(task);
-                                    peer_attempts.insert(peer, (PunchToken::random(), abort));
+                                    let progress = AttemptProgress::default();
+                                    progress.begin_transport();
+                                    peer_attempts.insert(
+                                        peer,
+                                        ActivePeerAttempt {
+                                            generation,
+                                            token: PunchToken::random(),
+                                            progress,
+                                            cancel: None,
+                                            abort,
+                                            join: None,
+                                        },
+                                    );
+                                    attempt_routes.insert((peer, generation), current_network_id);
                                     direct_dialing.insert(peer);
                                 }
                                 Err(_) => {
@@ -2541,7 +2957,10 @@ async fn run_session(
                             continue;
                         }
                         if let Some(client) = signal.as_ref() {
-                            if client.request_lookup(peer).await.is_err() {
+                            if request_peer_lookup(client, peer, &recovery_networks)
+                                .await
+                                .is_err()
+                            {
                                 queued_lookups.push_back((peer, generation));
                                 signal = None;
                                 schedule_reconnect(
@@ -2584,8 +3003,238 @@ async fn run_session(
                     }
                 }
             }
+            Wake::Rotate(peer) => {
+                if rotation_preparing.is_some() {
+                    let _ = events
+                        .send(SessionEvent::Diagnostic(
+                            "已有候选轮换正在进行，本设备继续使用现有退避".into(),
+                        ))
+                        .await;
+                    continue;
+                }
+                if manually_disconnected.contains(&peer)
+                    || resource_policy.borrow().for_peer(peer).disabled
+                    || peers.state(peer).is_some_and(PeerLifecycle::is_connected)
+                    || fast_recoveries.contains_key(&peer)
+                    || signal_server.trim().is_empty()
+                {
+                    continue;
+                }
+                let Some(preparation) =
+                    recovery_socket_config(&config.network, active_relay_server.clone())
+                else {
+                    let _ = events
+                        .send(SessionEvent::Diagnostic(format!(
+                            "设备 {} 需要刷新候选，但固定本地端口与手工广告地址无法安全并行轮换",
+                            peer.short()
+                        )))
+                        .await;
+                    continue;
+                };
+                rotation_request = rotation_request.wrapping_add(1);
+                let request = rotation_request;
+                rotation_preparing = Some((peer, request));
+                let rotation_inputs = input_tx.clone();
+                #[cfg(test)]
+                let test_network = config.test_prepared_networks.take();
+                #[cfg(not(test))]
+                let test_network = Option::<DesktopNetwork>::None;
+                session_tasks.spawn(async move {
+                    let result = match test_network {
+                        Some(prepared) => Ok(prepared),
+                        None => prepare_desktop_network(&preparation).await,
+                    };
+                    let _ = rotation_inputs
+                        .send(SessionInput::RotationPrepared {
+                            peer,
+                            request: RotationRequest::Maintenance(request),
+                            result,
+                        })
+                        .await;
+                });
+                let _ = events
+                    .send(SessionEvent::Diagnostic(format!(
+                        "设备 {} 连续路径失败；正在新增候选端点并仅重新匹配该设备",
+                        peer.short()
+                    )))
+                    .await;
+                warn!(peer = %peer.short(), "peer transport recovery triggered; preparing a private recovery endpoint");
+            }
+            Wake::Input(Some(SessionInput::RotationPrepared {
+                peer,
+                request,
+                result,
+            })) => {
+                let (valid_request, started) = match request {
+                    RotationRequest::Maintenance(request) => {
+                        let valid = rotation_preparing == Some((peer, request));
+                        if valid {
+                            rotation_preparing = None;
+                        }
+                        (valid && !fast_recoveries.contains_key(&peer), None)
+                    }
+                    RotationRequest::PathLoss(generation) => {
+                        let started = fast_recoveries
+                            .get(&peer)
+                            .filter(|(owner, _)| *owner == generation)
+                            .map(|(_, start)| *start);
+                        if started.is_some() {
+                            fast_recoveries.remove(&peer);
+                        }
+                        (started.is_some(), started)
+                    }
+                };
+                if !valid_request {
+                    if let Ok(network) = result {
+                        network.close();
+                    }
+                    continue;
+                }
+                let prepared = match result {
+                    Ok(prepared) if started.is_some() && prepared.local_candidates.is_empty() => {
+                        prepared.close();
+                        warn!(peer = %peer.short(), "恢复 UDP socket 没有可公布的候选");
+                        continue;
+                    }
+                    Ok(prepared) => prepared,
+                    Err(error) => {
+                        warn!(peer = %peer.short(), %error, "peer transport recovery network preparation failed");
+                        let _ = events
+                            .send(SessionEvent::Diagnostic(format!(
+                                "设备 {} 的增量候选准备失败，继续现有退避：{error}",
+                                peer.short()
+                            )))
+                            .await;
+                        continue;
+                    }
+                };
+                if manually_disconnected.contains(&peer)
+                    || resource_policy.borrow().for_peer(peer).disabled
+                    || peers.state(peer).is_some_and(PeerLifecycle::is_connected)
+                {
+                    prepared.close();
+                    debug!(peer = %peer.short(), "discarded prepared recovery network because identity, policy or peer state changed");
+                    continue;
+                }
+                if events.recovery.lock().unwrap().auth_failed(peer) {
+                    prepared.close();
+                    continue;
+                }
+                if !recovery_networks.contains_key(&peer) && recovery_networks.len() >= max_peers {
+                    prepared.close();
+                    warn!(peer = %peer.short(), "peer recovery deferred at network resource limit");
+                    continue;
+                }
+                if started.is_some()
+                    && let Some(attempt) = peer_attempts.get(&peer)
+                    && !attempt.progress.try_retire_stalled_path()
+                {
+                    prepared.close();
+                    continue;
+                }
+                // Cancel only this failed peer's producers before replacing its socket.
+                // The primary registration and every other peer retain their candidates,
+                // endpoints, authorization publishers and business streams.
+                if let Some(task) = peer_attempts.remove(&peer) {
+                    if started.is_some() {
+                        task.cancel_and_wait().await;
+                    } else {
+                        task.abort();
+                    }
+                }
+                pending_inbound.retain(|(id, _), _| *id != peer);
+                attempt_routes.retain(|(id, _), _| *id != peer);
+                deferred_candidates.remove(&peer);
+                reconnect_probes.remove(&peer);
+                peer_candidates.remove(&peer);
+                queued_lookups.retain(|(id, _)| *id != peer);
+                if let Some(generation) = peers.generation(peer)
+                    && peers.transition(peer, generation, PeerLifecycle::Disconnected)
+                {
+                    emit_peer_state(&events, peer, generation, PeerLifecycle::Disconnected).await;
+                }
+                if let Some(old) = recovery_networks.remove(&peer) {
+                    old.shutdown().await;
+                }
+                let route = next_network_id;
+                next_network_id = next_network_id.wrapping_add(1).max(2);
+                let mut accept_tasks = JoinSet::new();
+                for path in &prepared.paths {
+                    let endpoint = path.endpoint.clone();
+                    let family = path.family;
+                    let inputs = input_tx.clone();
+                    accept_tasks.spawn(async move {
+                        accept_incoming_loop(route, endpoint, family, inputs).await;
+                    });
+                }
+                let keepalives = start_mapping_keepalives(&prepared, &mut accept_tasks);
+                recovery_networks.insert(
+                    peer,
+                    RecoveryNetwork {
+                        route,
+                        network: prepared,
+                        accept_tasks,
+                        keepalives,
+                    },
+                );
+                let BeginPeerAttempt::Started(generation) = peers.begin_attempt(peer) else {
+                    if let Some(unused) = recovery_networks.remove(&peer) {
+                        unused.shutdown().await;
+                    }
+                    continue;
+                };
+                fresh_lookup_peers.insert(peer);
+                emit_peer_state(&events, peer, generation, PeerLifecycle::PeerPending).await;
+                if let Some(started) = started {
+                    recovery_timings.insert(peer, started);
+                    let elapsed_ms = started.elapsed().as_millis();
+                    warn!(peer = %peer.short(), generation, elapsed_ms, "对端路径未恢复，转入新候选配对");
+                    let _ = events
+                        .send(SessionEvent::Diagnostic(format!(
+                            "设备 {} 从检测到路径异常起 {elapsed_ms}ms，转入新候选配对",
+                            peer.short()
+                        )))
+                        .await;
+                }
+                if let Some(client) = signal.as_ref() {
+                    if request_peer_lookup(client, peer, &recovery_networks)
+                        .await
+                        .is_err()
+                    {
+                        queued_lookups.push_back((peer, generation));
+                        signal = None;
+                        schedule_reconnect(
+                            &events,
+                            &mut reconnect_attempt,
+                            &mut reconnect_sleep,
+                            "设备恢复的信令查询发送失败".into(),
+                        )
+                        .await;
+                    }
+                } else {
+                    queued_lookups.push_back((peer, generation));
+                }
+                if let Some(started) = started {
+                    let elapsed_ms = started.elapsed().as_millis();
+                    let queued_for_registration = signal.is_none();
+                    warn!(peer = %peer.short(), generation, route, elapsed_ms, queued_for_registration,
+                        "设备恢复候选查询已入队");
+                }
+                let _ = events
+                    .send(SessionEvent::Diagnostic(format!(
+                        "设备 {} 已准备独立恢复路径，正在重新匹配；其他设备连接保持",
+                        peer.short()
+                    )))
+                    .await;
+            }
             Wake::Command(Some(SessionCommand::RefreshNetwork(reason))) => {
                 let _ = events.send(SessionEvent::Diagnostic(reason.into())).await;
+                primary_accept_tasks.abort_all();
+                while primary_accept_tasks.join_next().await.is_some() {}
+                for (_, recovery) in recovery_networks.drain() {
+                    recovery.shutdown().await;
+                }
+                rotation_preparing = None;
                 // Retire every producer before replacing the input channel: callbacks from
                 // old sockets/handshakes must never authenticate into the refreshed network.
                 signal_generation = signal_generation.wrapping_add(1);
@@ -2593,8 +3242,10 @@ async fn run_session(
                 connect_task = None;
                 reconnect_sleep = None;
                 reconnect_attempt = 0;
+                #[allow(unused_variables)]
                 let lost_peers = connections.keys().copied().collect::<Vec<_>>();
-                if let Some(service) = &config.transfer {
+                #[cfg(feature = "agent-files")]
+                if let Some(service) = &files {
                     for peer in &lost_peers {
                         service.network_lost(*peer);
                         service.set_peer_flow_support(*peer, false);
@@ -2628,12 +3279,13 @@ async fn run_session(
                 while peer_tasks.join_next().await.is_some() {}
                 while session_tasks.join_next().await.is_some() {}
                 (input_tx, inputs) = mpsc::channel(SESSION_INPUT_CAPACITY);
-                if let Some(service) = &config.transfer {
+                #[cfg(feature = "agent-files")]
+                if let Some(service) = &files {
                     for peer in lost_peers {
                         let _ = service.settle_network_loss(peer).await;
                     }
                 }
-                peer_attempts.clear();
+                abort_all_peer_attempts(&mut peer_attempts).await;
                 direct_dialing.clear();
                 deferred_candidates.clear();
                 reconnect_probes.clear();
@@ -2642,6 +3294,9 @@ async fn run_session(
                 short_queries.clear();
                 credential_retries.clear();
                 peer_candidates.clear();
+                attempt_routes.clear();
+                connection_routes.clear();
+                fresh_lookup_peers.clear();
                 peer_capabilities.clear();
                 mapping_keepalives.clear();
                 // Keep credentials, trust, explicit routes, manual disconnects and the
@@ -2685,15 +3340,18 @@ async fn run_session(
                         continue;
                     }
                 }
+                current_network_id = next_network_id;
+                next_network_id = next_network_id.wrapping_add(1).max(1);
                 for path in &network.paths {
                     let endpoint = path.endpoint.clone();
                     let family = path.family;
                     let accept_inputs = input_tx.clone();
-                    session_tasks.spawn(async move {
-                        accept_incoming_loop(endpoint, family, accept_inputs).await;
+                    let route = current_network_id;
+                    primary_accept_tasks.spawn(async move {
+                        accept_incoming_loop(route, endpoint, family, accept_inputs).await;
                     });
                 }
-                mapping_keepalives = start_mapping_keepalives(&network, &mut session_tasks);
+                mapping_keepalives = start_mapping_keepalives(&network, &mut primary_accept_tasks);
                 if config.direct.enabled && config.direct.lan_discovery {
                     match crate::node::core::connectivity::Discovery::start(local_node, &network) {
                         Ok(d) => {
@@ -2775,13 +3433,14 @@ async fn run_session(
                                 task.abort();
                             }
                             mapping_keepalives =
-                                start_mapping_keepalives(&network, &mut session_tasks);
+                                start_mapping_keepalives(&network, &mut primary_accept_tasks);
                             for path in &network.paths {
                                 let endpoint = path.endpoint.clone();
                                 let family = path.family;
                                 let inputs = input_tx.clone();
-                                session_tasks.spawn(async move {
-                                    accept_incoming_loop(endpoint, family, inputs).await;
+                                let route = current_network_id;
+                                primary_accept_tasks.spawn(async move {
+                                    accept_incoming_loop(route, endpoint, family, inputs).await;
                                 });
                             }
                             let _ = events
@@ -2823,18 +3482,25 @@ async fn run_session(
                 let signal_changed = auth_updated.is_none();
                 if signal_changed {
                     signal_generation = signal_generation.wrapping_add(1);
+                    for (_, retired) in recovery_networks.drain() {
+                        retired.shutdown().await;
+                    }
                 }
                 // An explicit server change supersedes this generation's attempts
                 // and authenticated peers. An involuntary outage below preserves them.
                 for (_, (_, connection)) in connections.drain() {
                     connection.close(0u32.into(), b"desktop network reconfigured");
                 }
-                peer_attempts.clear();
+                abort_all_peer_attempts(&mut peer_attempts).await;
+                attempt_routes.clear();
+                connection_routes.clear();
+                fresh_lookup_peers.clear();
                 direct_dialing.clear();
                 deferred_candidates.clear();
                 peer_tasks.abort_all();
                 while peer_tasks.join_next().await.is_some() {}
-                if let Some(service) = &config.transfer {
+                #[cfg(feature = "agent-files")]
+                if let Some(service) = &files {
                     let _ = service.interrupt_all().await;
                 }
                 pending_inbound.clear();
@@ -3068,21 +3734,84 @@ async fn run_session(
                     {
                         continue;
                     }
+                    let canonical = canonical_candidates(&candidates);
+                    let (attempt_route, attempt_network) = recovery_networks
+                        .get(&node_id)
+                        .map(|recovery| (recovery.route, &recovery.network))
+                        .unwrap_or((current_network_id, &network));
+                    let primary = (attempt_route != current_network_id)
+                        .then_some((current_network_id, &network));
+                    let filtered_offer = candidates
+                        .iter()
+                        .copied()
+                        .filter(|candidate| candidate.kind != CandidateKind::Relay)
+                        .collect::<Vec<_>>();
+                    let offer_paths = peer_attempt_paths(
+                        attempt_route,
+                        attempt_network,
+                        primary,
+                        &filtered_offer,
+                    );
+                    let offer_usable = candidates.len() <= MAX_CANDIDATES
+                        && (!offer_paths.is_empty() || attempt_network.relay.is_some());
                     if peers
                         .state(node_id)
                         .is_some_and(|state| state.is_active() && !state.is_connected())
-                        && let Some((current_token, _)) = peer_attempts.get(&node_id)
+                        && let Some(attempt) = peer_attempts.get(&node_id)
                     {
                         // A new lookup can arrive before the old auth failure callback.
                         // Retain its authenticated signaling candidates rather than losing
                         // the only matching punch token or cancelling an active transport.
-                        if *current_token != token {
-                            deferred_candidates.insert(node_id, (candidates, token));
+                        let replaced = if attempt.token != token {
+                            if !offer_usable {
+                                let _ = events
+                                    .send(SessionEvent::Diagnostic(
+                                        "忽略无法用于本机路径的最新连接候选".into(),
+                                    ))
+                                    .await;
+                                continue;
+                            }
+                            if attempt.can_supersede(peers.state(node_id), token) {
+                                let generation = attempt.generation;
+                                let attempt = peer_attempts
+                                    .remove(&node_id)
+                                    .expect("attempt was checked above");
+                                attempt.cancel_and_wait().await;
+                                attempt_routes.remove(&(node_id, generation));
+                                pending_inbound.remove(&(node_id, generation));
+                                peer_candidates.remove(&node_id);
+                                reconnect_probes.remove(&node_id);
+                                direct_dialing.remove(&node_id);
+                                deferred_candidates.remove(&node_id);
+                                peers.transition(node_id, generation, PeerLifecycle::Disconnected);
+                                let _ = events
+                                    .send(SessionEvent::Diagnostic(
+                                        "收到更新的认证候选；旧尝试仍在打洞，已切换新令牌".into(),
+                                    ))
+                                    .await;
+                                true
+                            } else {
+                                deferred_candidates.insert(node_id, (candidates, token));
+                                continue;
+                            }
+                        } else {
+                            false
+                        };
+                        if !replaced {
+                            continue;
                         }
-                        continue;
                     }
-                    let canonical = canonical_candidates(&candidates);
-                    if network.relay.is_some()
+                    let connected_network_id = connection_routes
+                        .get(&node_id)
+                        .copied()
+                        .unwrap_or(current_network_id);
+                    let connected_network = network_for_route(
+                        connected_network_id,
+                        current_network_id,
+                        &network,
+                        &recovery_networks,
+                    );
+                    if connected_network.is_some_and(|network| network.relay.is_some())
                         && peers
                             .state(node_id)
                             .is_some_and(PeerLifecycle::is_connected)
@@ -3096,19 +3825,26 @@ async fn run_session(
                     if peers
                         .state(node_id)
                         .is_some_and(PeerLifecycle::is_connected)
-                        && peer_candidates
-                            .get(&node_id)
-                            .is_some_and(|(generation, old)| {
-                                peers.is_current(node_id, *generation) && *old == canonical
-                            })
                     {
                         let _ = events
                             .send(SessionEvent::Diagnostic(
-                                "地址核对完毕，现有认证连接继续使用".into(),
+                                if peer_candidates
+                                    .get(&node_id)
+                                    .is_some_and(|(generation, old)| {
+                                        peers.is_current(node_id, *generation) && *old == canonical
+                                    })
+                                {
+                                    "地址核对完毕，现有认证连接继续使用"
+                                } else {
+                                    "收到对端地址；现有认证连接保留，新路径仅在探针确认后启用"
+                                }
+                                .into(),
                             ))
                             .await;
                         if candidates.len() <= MAX_CANDIDATES
-                            && !network.reachable_candidates(&candidates).is_empty()
+                            && connected_network.is_some_and(|network| {
+                                !network.reachable_candidates(&candidates).is_empty()
+                            })
                             && connections
                                 .get(&node_id)
                                 .is_some_and(|(_, c)| c.close_reason().is_none())
@@ -3118,7 +3854,8 @@ async fn run_session(
                             if watches.len() >= MAX_RECONNECT_PROBES_PER_PEER {
                                 watches.pop_front();
                             }
-                            let receivers = network
+                            let receivers = connected_network
+                                .expect("checked above")
                                 .paths
                                 .iter()
                                 .filter(|path| !path.reachable_candidates(&candidates).is_empty())
@@ -3131,6 +3868,7 @@ async fn run_session(
                             if !receivers.is_empty() {
                                 watches.push_back(ReconnectProbe {
                                     generation,
+                                    network: connected_network_id,
                                     candidates,
                                     token,
                                     receivers,
@@ -3145,21 +3883,16 @@ async fn run_session(
                     if peers
                         .state(node_id)
                         .is_some_and(PeerLifecycle::is_connected)
-                        && (connections
+                        && connections
                             .get(&node_id)
                             .is_some_and(|(_, connection)| connection.close_reason().is_some())
-                            || peer_candidates
-                                .get(&node_id)
-                                .is_some_and(|(generation, old)| {
-                                    peers.is_current(node_id, *generation) && *old != canonical
-                                }))
                         && !network.reachable_candidates(&candidates).is_empty()
                     {
-                        // Changed mapping or a closed transport whose callback is still queued.
-                        // Retire only this generation; new Punch/QUIC/identity/capability
-                        // checks remain mandatory. Old closure callbacks are fenced.
+                        // A changed mapping alone never retires a live winner. This branch
+                        // only clears a transport that Quinn has already closed.
                         if let Some((generation, connection)) = connections.remove(&node_id) {
-                            if let Some(service) = config.transfer.clone() {
+                            #[cfg(feature = "agent-files")]
+                            if let Some(service) = files.clone() {
                                 service.network_lost(node_id);
                                 peer_tasks.spawn(async move {
                                     let _ = service.settle_network_loss(node_id).await;
@@ -3176,7 +3909,8 @@ async fn run_session(
                             );
                             connection.close(0u32.into(), b"peer mapping changed");
                             peer_capabilities.remove(&node_id);
-                            if let Some(service) = config.transfer.as_ref() {
+                            #[cfg(feature = "agent-files")]
+                            if let Some(service) = files.as_ref() {
                                 service.set_peer_flow_support(node_id, false);
                             }
                             if let Some(updates) = peer_connection_updates.get(&node_id) {
@@ -3192,23 +3926,32 @@ async fn run_session(
                                 )
                                 .await;
                             }
+                            connection_routes.remove(&node_id);
                         }
                         peer_candidates.remove(&node_id);
                         reconnect_probes.remove(&node_id);
                     }
-                    if let Some((generation, attempt)) = start_peer_attempt(
+                    reconnect_probes.remove(&node_id);
+                    if let Some(attempt) = start_peer_attempt(
                         node_id,
                         candidates,
                         token,
                         local_node,
                         identity.clone(),
-                        &network,
+                        attempt_route,
+                        attempt_network,
+                        (attempt_route != current_network_id)
+                            .then_some((current_network_id, &network)),
                         &events,
                         &input_tx,
                         &semaphore,
                         &mut peers,
                         &mut pending_inbound,
-                        &mut peer_tasks,
+                        if fast_recoveries.contains_key(&node_id) {
+                            RECOVERY_PUNCH_CONFIG
+                        } else {
+                            PEER_PUNCH_CONFIG
+                        },
                         auth_context.clone(),
                         remote_verifier.clone(),
                         AttemptOptions {
@@ -3227,8 +3970,10 @@ async fn run_session(
                     )
                     .await
                     {
-                        peer_attempts.insert(node_id, (token, attempt));
+                        let generation = attempt.generation;
+                        peer_attempts.insert(node_id, attempt);
                         peer_candidates.insert(node_id, (generation, canonical));
+                        attempt_routes.insert((node_id, generation), attempt_route);
                     }
                 }
                 SignalMessage::ShortResolved { short_id, node_id } => {
@@ -3240,14 +3985,13 @@ async fn run_session(
                             })
                             .await;
                         if let Some(peer) = node_id {
-                            if resolved_short_ids.len()
-                                < crate::node::core::network_state::MAX_PEERS
+                            if resolved_short_ids.len() < max_peers
                                 || resolved_short_ids.contains_key(&peer)
                             {
                                 resolved_short_ids.insert(peer, short_id);
                             }
                             if peer != local_node
-                                && (credentials.len() < crate::node::core::network_state::MAX_PEERS
+                                && (credentials.len() < max_peers
                                     || credentials.contains_key(&peer))
                             {
                                 let _ = command_tx.try_send(match password {
@@ -3271,6 +4015,7 @@ async fn run_session(
                     for (peer, generation) in peers.pending_peers() {
                         if peers.transition(peer, generation, PeerLifecycle::Failed(detail.clone()))
                         {
+                            fresh_lookup_peers.remove(&peer);
                             fail_peer_tunnels(
                                 peer,
                                 &detail,
@@ -3324,7 +4069,7 @@ async fn run_session(
                         if let Some(short_id) = client.short_id() {
                             let _ = events.send(SessionEvent::ShortIdRegistered(short_id)).await;
                         }
-                        signal = Some(client);
+                        signal = Some(*client);
                         reconnect_attempt = 0;
                         reconnect_sleep = None;
                         let _ = events
@@ -3341,7 +4086,9 @@ async fn run_session(
                                 queued_lookups.push_front((peer, generation));
                                 break;
                             };
-                            if let Err(error) = client.request_lookup(peer).await {
+                            if let Err(error) =
+                                request_peer_lookup(client, peer, &recovery_networks).await
+                            {
                                 warn!(%error, "发送待处理 lookup 失败");
                                 queued_lookups.push_front((peer, generation));
                                 signal = None;
@@ -3353,6 +4100,13 @@ async fn run_session(
                                 )
                                 .await;
                                 break;
+                            }
+                            if fresh_lookup_peers.contains(&peer)
+                                && let Some(started) = recovery_timings.get(&peer)
+                            {
+                                tracing::info!(peer = %peer.short(), generation,
+                                    elapsed_ms = started.elapsed().as_millis(),
+                                    "信令重新注册后已提交设备恢复候选查询");
                             }
                         }
                     }
@@ -3367,10 +4121,16 @@ async fn run_session(
                     }
                 }
             }
-            Wake::Input(Some(SessionInput::Incoming(family, incoming))) => {
+            Wake::Input(Some(SessionInput::Incoming(network_id, family, incoming))) => {
                 let incoming = *incoming;
                 let remote = incoming.remote_address();
-                let route = network
+                let Some(source_network) =
+                    network_for_route(network_id, current_network_id, &network, &recovery_networks)
+                else {
+                    incoming.refuse();
+                    continue;
+                };
+                let route = source_network
                     .path(family)
                     .and_then(|path| path.punch_socket.claim_authorized_peer(remote))
                     .or_else(|| pending_ipv6_route(remote, local_node, &peers, &peer_candidates));
@@ -3379,8 +4139,8 @@ async fn run_session(
                     && !should_initiate_quic(local_node, peer)
                     && let Some(waiting) = pending_inbound.get(&(peer, generation))
                 {
-                    if let Err(error) = waiting.try_send(incoming) {
-                        error.into_inner().refuse();
+                    if let Err(error) = waiting.try_send((network_id, incoming)) {
+                        error.into_inner().1.refuse();
                     }
                     continue;
                 }
@@ -3398,13 +4158,14 @@ async fn run_session(
                     let identity = identity.clone();
                     let inputs = input_tx.clone();
                     peer_tasks.spawn(async move {
-                        direct::identify(incoming, identity, inputs, permit).await;
+                        direct::identify(network_id, incoming, identity, inputs, permit).await;
                     });
                 } else {
                     incoming.refuse();
                 }
             }
             Wake::Input(Some(SessionInput::DirectIdentified {
+                route,
                 peer,
                 prepared,
                 permit,
@@ -3414,12 +4175,15 @@ async fn run_session(
                     || resource_policy.borrow().for_peer(peer).disabled
                     || peers.state(peer).is_some_and(PeerLifecycle::is_connected)
                     || (direct_dialing.contains(&peer) && should_initiate_quic(local_node, peer))
+                    || network_for_route(route, current_network_id, &network, &recovery_networks)
+                        .is_none()
                 {
                     continue;
                 }
-                if let Some((_, attempt)) = peer_attempts.remove(&peer) {
+                if let Some(attempt) = peer_attempts.remove(&peer) {
                     attempt.abort();
                 }
+                attempt_routes.retain(|(id, _), _| *id != peer);
                 direct_dialing.remove(&peer);
                 if let Some(generation) = peers.generation(peer) {
                     peers.transition(peer, generation, PeerLifecycle::Disconnected);
@@ -3430,6 +4194,7 @@ async fn run_session(
                 };
                 queued_lookups.retain(|(id, _)| *id != peer);
                 emit_peer_state(&events, peer, generation, PeerLifecycle::Authenticating).await;
+                attempt_routes.insert((peer, generation), route);
                 let task = direct::accept(
                     prepared,
                     peer,
@@ -3443,7 +4208,19 @@ async fn run_session(
                     permit,
                 );
                 let abort = peer_tasks.spawn(task);
-                peer_attempts.insert(peer, (PunchToken::random(), abort));
+                let progress = AttemptProgress::default();
+                progress.begin_transport();
+                peer_attempts.insert(
+                    peer,
+                    ActivePeerAttempt {
+                        generation,
+                        token: PunchToken::random(),
+                        progress,
+                        cancel: None,
+                        abort,
+                        join: None,
+                    },
+                );
             }
             Wake::Input(Some(SessionInput::PeerPath {
                 peer,
@@ -3475,6 +4252,7 @@ async fn run_session(
                 }
             }
             Wake::Input(Some(SessionInput::PeerConnected {
+                route,
                 peer,
                 generation,
                 capabilities,
@@ -3492,15 +4270,43 @@ async fn run_session(
                 if !transport_can_publish(&peers, peer, generation, &connection) {
                     continue;
                 }
+                let attempted_route = attempt_routes.remove(&(peer, generation));
+                let network_id = route.or(attempted_route).unwrap_or(current_network_id);
+                let Some(connection_network) =
+                    network_for_route(network_id, current_network_id, &network, &recovery_networks)
+                else {
+                    connection.close(0u32.into(), b"connection network generation retired");
+                    continue;
+                };
+                let connection_remote = connection.remote_address();
+                let connection_family = AddressFamily::of(connection_remote);
+                let connection_local = connection_network
+                    .path(connection_family)
+                    .map(|path| path.local_addr);
+                let relay = connection_network
+                    .relay
+                    .as_ref()
+                    .is_some_and(|relay| relay.endpoints.is_relay(&connection));
+                udp_diag::session_winner(
+                    peer,
+                    generation,
+                    network_id,
+                    if network_id == current_network_id {
+                        "primary"
+                    } else {
+                        "recovery"
+                    },
+                    connection_local,
+                    connection_remote,
+                    if relay { "relay" } else { "direct" },
+                );
+                let transport_label = connection_network.transport_label(&connection);
                 let _ = events
                     .send(SessionEvent::PeerTransport {
                         peer,
                         generation,
-                        relay: network
-                            .relay
-                            .as_ref()
-                            .is_some_and(|r| r.endpoints.is_relay(&connection)),
-                        family: AddressFamily::of(connection.remote_address()),
+                        relay,
+                        family: connection_family,
                     })
                     .await;
                 let _ = events
@@ -3510,7 +4316,7 @@ async fn run_session(
                         detail: format!(
                             "对端 {} 已认证 transport：{}",
                             peer.short(),
-                            network.transport_label(&connection)
+                            transport_label
                         ),
                     })
                     .await;
@@ -3573,6 +4379,7 @@ async fn run_session(
                     connection.close(0u32.into(), b"stale peer generation");
                     continue;
                 }
+                #[cfg(test)]
                 if let Some(short) = resolved_short_ids.get(&peer) {
                     let mut updated = trusted_devices.clone();
                     if let Some(device) = updated.iter_mut().find(|d| {
@@ -3609,7 +4416,7 @@ async fn run_session(
                         }
                     }
                 }
-                if capabilities & crate::node::core::protocol::CAP_TRUSTED_DEVICE_AUTH == 0 {
+                if capabilities & veytrane_node::capability::CAP_TRUSTED_DEVICE_AUTH == 0 {
                     let _ = events
                         .send(SessionEvent::Diagnostic(
                             "对端不支持可信设备授权；本次仅使用密码认证".into(),
@@ -3617,20 +4424,35 @@ async fn run_session(
                         .await;
                 }
                 reconnect_probes.remove(&peer);
+                fresh_lookup_peers.remove(&peer);
+                fast_recoveries.remove(&peer);
+                if let Some(start) = recovery_timings.remove(&peer) {
+                    let elapsed_ms = start.elapsed().as_millis();
+                    warn!(peer = %peer.short(), generation, elapsed_ms, "对端路径恢复并完成认证");
+                    let _ = events
+                        .send(SessionEvent::Diagnostic(format!(
+                            "设备 {} 从检测到路径异常起 {elapsed_ms}ms，恢复连接并完成认证",
+                            peer.short()
+                        )))
+                        .await;
+                }
                 connections.insert(peer, (generation, connection.clone()));
+                connection_routes.insert(peer, network_id);
                 peer_capabilities.insert(peer, capabilities);
-                if let Some(service) = config.transfer.as_ref() {
+                #[cfg(feature = "agent-files")]
+                if let Some(service) = files.as_ref() {
                     service.set_peer_incremental_support(
                         peer,
-                        capabilities & crate::node::core::protocol::CAP_INCREMENTAL_DIRECTORY != 0,
+                        capabilities & veytrane_node::capability::CAP_INCREMENTAL_DIRECTORY != 0,
                     );
                     service.set_peer_flow_support(
                         peer,
-                        capabilities & crate::node::core::protocol::CAP_FILE_FLOW != 0,
+                        capabilities & veytrane_node::capability::CAP_FILE_FLOW != 0,
                     );
                 }
-                if capabilities & crate::node::core::protocol::CAP_AUTO_RESUME == 0
-                    && let Some(service) = &config.transfer
+                #[cfg(feature = "agent-files")]
+                if capabilities & veytrane_node::capability::CAP_AUTO_RESUME == 0
+                    && let Some(service) = &files
                     && service.cancel_peer_recovery(peer)
                 {
                     let _ = events
@@ -3639,7 +4461,7 @@ async fn run_session(
                         ))
                         .await;
                 }
-                if capabilities & crate::node::core::protocol::CAP_TCP_TUNNEL == 0 {
+                if capabilities & veytrane_node::capability::CAP_TCP_TUNNEL == 0 {
                     let incompatible_rules = running_tunnels
                         .iter()
                         .filter(|(_, running)| running.rule.peer_node_id == peer.to_hex())
@@ -3660,16 +4482,19 @@ async fn run_session(
                     .or_insert_with(|| watch::channel(None).0)
                     .send_replace(
                         (authorization.outbound_authorized()
-                            && capabilities & crate::node::core::protocol::CAP_TCP_TUNNEL != 0)
+                            && capabilities & veytrane_node::capability::CAP_TCP_TUNNEL != 0)
                             .then(|| connection.clone()),
                     );
-                emit_peer_state(
-                    &events,
-                    peer,
-                    generation,
-                    PeerLifecycle::Connected(authorization),
-                )
-                .await;
+                events
+                    .send_with_negotiation(
+                        SessionEvent::PeerState {
+                            peer,
+                            generation,
+                            state: PeerLifecycle::Connected(authorization),
+                        },
+                        Some(capabilities),
+                    )
+                    .await;
                 emit_lifecycle(&events, NetworkLifecycle::Connected { peer }).await;
                 if authorization.outbound_authorized() {
                     let ready = waiting_tunnels
@@ -3701,79 +4526,153 @@ async fn run_session(
                         .await;
                     }
                 }
-                let transfer = config.transfer.clone();
+                let business = business.clone();
                 let business_connection = connection.clone();
                 let allowed_targets = allowed_forward_targets.subscribe();
                 let resources = resource_policy.subscribe();
                 let business_events = events.clone();
-                let service_tcp_streams = forward_streams.clone();
                 peer_tasks.spawn(async move {
-                    let (_dispatcher, incoming) = crate::node::core::dispatch::Dispatcher::start(
+                    use veytrane_node::{
+                        capability::{CAP_FILE_TRANSFER, CAP_SPEED_EXECUTION, CAP_TCP_TUNNEL},
+                        dispatch::Dispatcher,
+                        wire::StreamKind,
+                    };
+
+                    let registered = [
+                        (CAP_FILE_TRANSFER, StreamKind::File),
+                        (CAP_TCP_TUNNEL, StreamKind::Service),
+                        (CAP_SPEED_EXECUTION, StreamKind::Speed),
+                    ]
+                    .into_iter()
+                    .filter_map(|(bit, kind)| (capabilities & bit != 0).then_some(kind))
+                    .collect::<Vec<_>>();
+                    let (_dispatcher, incoming) = match Dispatcher::start_registered(
                         business_connection.clone(),
-                        capabilities,
-                    );
-                    let crate::node::core::dispatch::Incoming {
-                        files,
-                        services,
-                        speed,
-                    } = incoming;
-                    if let Some(service) = transfer {
-                        let inlets = crate::node::core::transfer::FileInlets::new(
-                            files,
-                            speed,
-                            resources.clone(),
-                        );
-                        let (file_result, service_result) = tokio::join!(
-                            service.serve_dispatched(
-                                business_connection,
-                                peer,
-                                local_node,
-                                live.clone(),
-                                inlets
-                            ),
-                            crate::node::core::services::serve(
-                                peer,
-                                live,
-                                allowed_targets,
-                                resources,
-                                services,
-                                service_tcp_streams
-                            ),
-                        );
-                        if file_result.is_err() || service_result.is_err() {
-                            let _ = business_events
-                                .send(SessionEvent::Diagnostic(
-                                    "节点业务会话已结束；任务状态以持久记录为准".into(),
-                                ))
-                                .await;
+                        &registered,
+                    ) {
+                        Ok(dispatch) => dispatch,
+                        Err(error) => {
+                            warn!(%error, "节点业务流注册失败");
+                            business_connection.close(0u32.into(), b"stream registration failed");
+                            return;
                         }
-                    } else {
-                        drop(files);
-                        drop(speed);
-                        let _ = crate::node::core::services::serve(
+                    };
+                    let outcome = business
+                        .serve(BusinessContext {
+                            connection: business_connection,
                             peer,
-                            live,
-                            allowed_targets,
+                            #[cfg(feature = "node-speed")]
+                            local: local_node,
+                            authorization: live.clone(),
+                            targets: allowed_targets,
                             resources,
-                            services,
-                            service_tcp_streams,
-                        )
+                            incoming,
+                        })
                         .await;
+                    if outcome.report_end {
+                        let _ = business_events
+                            .send(SessionEvent::Diagnostic("节点业务流处理已结束".into()))
+                            .await;
                     }
                 });
                 let closed_inputs = input_tx.clone();
+                let can_probe = !signal_server.trim().is_empty()
+                    && !relay
+                    && !connection_network.local_candidates.is_empty();
+                let preparation = can_probe
+                    .then(|| recovery_socket_config(&config.network, active_relay_server.clone()))
+                    .flatten();
+                let preparation_slots = recovery_preparations.clone();
+                #[cfg(test)]
+                let test_networks = config.test_prepared_networks.clone();
                 peer_tasks.spawn(async move {
-                    let reason = connection.closed().await;
-                    let network_interruption = recoverable_transport_close(&reason);
-                    let detail = reason.to_string();
-                    let _ = closed_inputs
+                    let mut suspected_at = None;
+                    let mut preparing = JoinSet::new();
+                    let prepare = |tasks: &mut JoinSet<Result<DesktopNetwork>>| {
+                        let Some(config) = preparation.clone() else {
+                            return;
+                        };
+                        let Ok(permit) = preparation_slots.clone().try_acquire_owned() else {
+                            return;
+                        };
+                        #[cfg(test)]
+                        let test_network = test_networks.take();
+                        tasks.spawn(async move {
+                            let _permit = permit;
+                            #[cfg(test)]
+                            if let Some(network) = test_network {
+                                return Ok(network);
+                            }
+                            prepare_desktop_network(&config).await
+                        });
+                    };
+                    // Fixed advertisements can still probe and use their socket with
+                    // a new offer from the other peer, even when they cannot rotate.
+                    let reason = if can_probe {
+                        recovery::monitor_path(&connection, |observation| match observation {
+                            recovery::PathObservation::Suspect(started) => {
+                                suspected_at = Some(started);
+                                prepare(&mut preparing);
+                                warn!(peer = %peer.short(), generation, "对端路径疑似失效，开始短周期探测");
+                            }
+                            recovery::PathObservation::Cleared { acknowledged } => {
+                                preparing = JoinSet::new();
+                                if let Some(started) = suspected_at.take() {
+                                    tracing::info!(peer = %peer.short(), generation, acknowledged,
+                                        elapsed_ms = started.elapsed().as_millis(), "结束对端路径探测");
+                                }
+                            }
+                        }).await
+                    } else {
+                        Some(connection.closed().await)
+                    };
+                    let (detail, network_interruption) = match reason {
+                        Some(reason) => (reason.to_string(), recoverable_transport_close(&reason)),
+                        None => {
+                            let detail = "对端 UDP 路径探测超时";
+                            warn!(peer = %peer.short(), generation,
+                                elapsed_ms = suspected_at.map(|start| start.elapsed().as_millis()),
+                                "对端路径探测超时");
+                            connection.close(NETWORK_REFRESH_CLOSE_CODE.into(), detail.as_bytes());
+                            (detail.into(), true)
+                        }
+                    };
+                    let recovery_started = if network_interruption {
+                        let started = suspected_at.unwrap_or_else(time::Instant::now);
+                        // A confirmed close can arrive before the idle-path probe.
+                        if suspected_at.is_none() {
+                            prepare(&mut preparing);
+                            warn!(peer = %peer.short(), generation, "对端传输已断开，开始准备恢复候选");
+                        }
+                        (!preparing.is_empty()).then_some(started)
+                    } else {
+                        None
+                    };
+                    if closed_inputs
                         .send(SessionInput::PeerClosed {
                             peer,
                             generation,
                             detail,
                             network_interruption,
+                            recovery_started,
                         })
-                        .await;
+                        .await.is_err() {
+                        return;
+                    }
+                    if let Some(started) = recovery_started {
+                        time::sleep_until(started + recovery::PATH_RECOVERY_WINDOW).await;
+                        // An ACK clears the previous JoinSet, so the current window owns one task.
+                        let result = preparing.join_next().await
+                            .expect("recovery_started requires a preparation task")
+                            .unwrap_or_else(|error| {
+                                Err(Error::Transport(format!("恢复 socket 准备任务失败：{error}")))
+                            });
+                        let _ = closed_inputs.send(SessionInput::RotationPrepared {
+                            peer,
+                            request: RotationRequest::PathLoss(generation),
+                            result,
+                        }).await;
+                    }
                 });
             }
             Wake::Input(Some(SessionInput::PeerFailed {
@@ -3781,47 +4680,71 @@ async fn run_session(
                 generation,
                 detail,
             })) => {
-                if peers.is_current(peer, generation) {
-                    direct_dialing.remove(&peer);
-                }
+                attempt_routes.remove(&(peer, generation));
                 pending_inbound.remove(&(peer, generation));
                 if peers.is_current(peer, generation) {
-                    peer_attempts.remove(&peer);
-                    let candidate = deferred_candidates.remove(&peer);
+                    direct_dialing.remove(&peer);
+                    let failed_token = peer_attempts.remove(&peer).map(|attempt| attempt.token);
+                    let candidate = deferred_candidates
+                        .remove(&peer)
+                        .filter(|(_, token)| Some(*token) != failed_token);
                     let credential_retry = credential_retries.remove(&peer);
-                    if candidate.is_some() || credential_retry {
-                        peers.transition(peer, generation, PeerLifecycle::Failed(detail));
-                        let retry = candidate.map_or(
-                            SessionCommand::ConnectPeer(peer),
-                            |(candidates, token)| SessionCommand::RetryCandidates {
+                    if peers.transition(peer, generation, PeerLifecycle::Failed(detail.clone())) {
+                        peer_candidates.remove(&peer);
+                        emit_peer_state(
+                            &events,
+                            peer,
+                            generation,
+                            PeerLifecycle::Failed(detail.clone()),
+                        )
+                        .await;
+                        let auth_failed = events.recovery.lock().unwrap().auth_failed(peer);
+                        if auth_failed {
+                            fresh_lookup_peers.remove(&peer);
+                            fast_recoveries.remove(&peer);
+                            recovery_timings.remove(&peer);
+                            debug!(
+                                peer = %peer.short(),
+                                "peer authentication failure keeps autonomous lookup and transport recovery paused"
+                            );
+                        }
+                        if let Some((candidates, token)) = candidate {
+                            let _ = command_tx.try_send(SessionCommand::RetryCandidates {
                                 peer,
                                 candidates,
                                 token,
-                            },
+                            });
+                            continue;
+                        }
+                        if credential_retry {
+                            let _ = command_tx.try_send(SessionCommand::ConnectPeer(peer));
+                            continue;
+                        }
+                        fail_peer_tunnels(
+                            peer,
+                            &detail,
+                            &running_tunnels,
+                            &mut forced_tunnel_errors,
                         );
-                        let _ = command_tx.try_send(retry);
-                        continue;
                     }
                 }
-                if peers.transition(peer, generation, PeerLifecycle::Failed(detail.clone())) {
-                    peer_candidates.remove(&peer);
-                    fail_peer_tunnels(peer, &detail, &running_tunnels, &mut forced_tunnel_errors);
-                    emit_peer_state(
-                        &events,
-                        peer,
-                        generation,
-                        PeerLifecycle::Failed(detail.clone()),
-                    )
-                    .await;
-                }
+                release_unused_recovery_networks(
+                    &mut recovery_networks,
+                    &connection_routes,
+                    &attempt_routes,
+                    &fresh_lookup_peers,
+                    &fast_recoveries,
+                )
+                .await;
             }
             Wake::Input(Some(SessionInput::PeerClosed {
                 peer,
                 generation,
                 detail,
                 network_interruption,
+                recovery_started,
             })) => {
-                #[cfg(test)]
+                #[cfg(all(test, feature = "node"))]
                 let network_interruption =
                     network_interruption || test_network_losses.remove(&(peer, generation));
                 if peers.is_current(peer, generation)
@@ -3829,25 +4752,40 @@ async fn run_session(
                         .get(&peer)
                         .is_some_and(|(current, _)| *current == generation)
                 {
-                    if network_interruption && let Some(service) = &config.transfer {
+                    if let Some(start) = recovery_started {
+                        fast_recoveries.insert(peer, (generation, start));
+                        recovery_timings.insert(peer, start);
+                    }
+                    let closed_network = connection_routes
+                        .remove(&peer)
+                        .unwrap_or(current_network_id);
+                    #[cfg(feature = "agent-files")]
+                    if network_interruption && let Some(service) = &files {
                         service.network_lost(peer);
                     }
                     connections.remove(&peer);
                     if let Some((_, _, rights)) = authorizations.remove(&peer) {
                         rights.send_replace(RemoteAuthorization::default());
                     }
-                    if !network_interruption && let Some(service) = &config.transfer {
+                    #[cfg(feature = "node-speed")]
+                    if let Some(service) = &speed_service {
+                        service.revoke_authorization(peer, RemoteAuthorization::default());
+                    }
+                    #[cfg(feature = "agent-files")]
+                    if !network_interruption && let Some(service) = &files {
                         let _ = service
                             .revoke_authorization(peer, RemoteAuthorization::default())
                             .await;
                     }
-                    if network_interruption && let Some(service) = config.transfer.clone() {
+                    #[cfg(feature = "agent-files")]
+                    if network_interruption && let Some(service) = files.clone() {
                         peer_tasks.spawn(async move {
                             let _ = service.settle_network_loss(peer).await;
                         });
                     }
                     peer_capabilities.remove(&peer);
-                    if let Some(service) = config.transfer.as_ref() {
+                    #[cfg(feature = "agent-files")]
+                    if let Some(service) = files.as_ref() {
                         service.set_peer_flow_support(peer, false);
                     }
                     if let Some(updates) = peer_connection_updates.get(&peer) {
@@ -3874,12 +4812,21 @@ async fn run_session(
                             })
                             .await;
                     }
-                    if !affected_rules.is_empty() {
-                        let _ = command_tx.try_send(SessionCommand::ConnectPeer(peer));
-                    }
                     peer_candidates.remove(&peer);
-                    let relay_retry = if network.relay.is_some() {
-                        reconnect_probes.remove(&peer); // retire old token/source routes first
+                    let latest_probe = reconnect_probes.remove(&peer).and_then(|watches| {
+                        watches.into_iter().rev().find_map(|watch| {
+                            (watch.generation == generation && !watch.deadline.is_elapsed())
+                                .then_some((watch.candidates, watch.token))
+                        })
+                    });
+                    let relay_retry = if network_for_route(
+                        closed_network,
+                        current_network_id,
+                        &network,
+                        &recovery_networks,
+                    )
+                    .is_some_and(|network| network.relay.is_some())
+                    {
                         deferred_candidates.remove(&peer)
                     } else {
                         None
@@ -3896,14 +4843,31 @@ async fn run_session(
                         )
                         .await;
                     }
-                    if let Some((candidates, token)) = relay_retry {
+                    // An offer may have arrived just before the loss callback. Once
+                    // the old transport is gone, actively probe that same token.
+                    if let Some((candidates, token)) = relay_retry
+                        .or_else(|| network_interruption.then_some(latest_probe).flatten())
+                    {
                         let _ = command_tx.try_send(SessionCommand::RetryCandidates {
                             peer,
                             candidates,
                             token,
                         });
+                    } else if recovery_started
+                        .is_some_and(|start| start.elapsed() < recovery::PATH_RECOVERY_WINDOW)
+                        || (recovery_started.is_none() && !affected_rules.is_empty())
+                    {
+                        let _ = command_tx.try_send(SessionCommand::ConnectPeer(peer));
                     }
                 }
+                release_unused_recovery_networks(
+                    &mut recovery_networks,
+                    &connection_routes,
+                    &attempt_routes,
+                    &fresh_lookup_peers,
+                    &fast_recoveries,
+                )
+                .await;
             }
             Wake::ReconnectProbe(peer, index, ready) => {
                 let Some(probe) = reconnect_probes
@@ -3914,6 +4878,7 @@ async fn run_session(
                 };
                 let ReconnectProbe {
                     generation,
+                    network: network_id,
                     candidates,
                     token,
                     receivers,
@@ -3930,8 +4895,15 @@ async fn run_session(
                     continue;
                 }
                 reconnect_probes.remove(&peer);
+                let attempt_network =
+                    network_for_route(network_id, current_network_id, &network, &recovery_networks);
+                let Some(attempt_network) = attempt_network else {
+                    continue;
+                };
                 if let Some((_, old)) = connections.remove(&peer) {
-                    if let Some(service) = config.transfer.clone() {
+                    connection_routes.remove(&peer);
+                    #[cfg(feature = "agent-files")]
+                    if let Some(service) = files.clone() {
                         service.network_lost(peer);
                         peer_tasks.spawn(async move {
                             let _ = service.settle_network_loss(peer).await;
@@ -3948,7 +4920,8 @@ async fn run_session(
                     );
                     old.close(0u32.into(), b"peer requested fresh authenticated transport");
                     peer_capabilities.remove(&peer);
-                    if let Some(service) = config.transfer.as_ref() {
+                    #[cfg(feature = "agent-files")]
+                    if let Some(service) = files.as_ref() {
                         service.set_peer_flow_support(peer, false);
                     }
                     if let Some(updates) = peer_connection_updates.get(&peer) {
@@ -3959,19 +4932,25 @@ async fn run_session(
                     emit_peer_state(&events, peer, generation, PeerLifecycle::Disconnected).await;
                 }
                 let canonical = canonical_candidates(&candidates);
-                if let Some((generation, attempt)) = start_peer_attempt(
+                if let Some(attempt) = start_peer_attempt(
                     peer,
                     candidates,
                     token,
                     local_node,
                     identity.clone(),
-                    &network,
+                    network_id,
+                    attempt_network,
+                    (network_id != current_network_id).then_some((current_network_id, &network)),
                     &events,
                     &input_tx,
                     &semaphore,
                     &mut peers,
                     &mut pending_inbound,
-                    &mut peer_tasks,
+                    if fast_recoveries.contains_key(&peer) {
+                        RECOVERY_PUNCH_CONFIG
+                    } else {
+                        PEER_PUNCH_CONFIG
+                    },
                     auth_context.clone(),
                     remote_verifier.clone(),
                     AttemptOptions {
@@ -3990,12 +4969,15 @@ async fn run_session(
                 )
                 .await
                 {
-                    peer_attempts.insert(peer, (token, attempt));
+                    let generation = attempt.generation;
+                    peer_attempts.insert(peer, attempt);
                     peer_candidates.insert(peer, (generation, canonical));
+                    attempt_routes.insert((peer, generation), network_id);
                 }
             }
             Wake::QueueChanged => {}
             Wake::Maintenance => {
+                recovery_timings.retain(|peer, _| peers.generation(*peer).is_some());
                 // Subscriptions are the actual active Agent-owned mappings, including
                 // manually started rules. Stopped/deleted rules drop their receivers.
                 let mut wanted = peer_connection_updates
@@ -4013,6 +4995,7 @@ async fn run_session(
                     if manually_disconnected.contains(&peer)
                         || resource_policy.borrow().for_peer(peer).disabled
                         || peers.state(peer).is_some_and(PeerLifecycle::is_active)
+                        || fast_recoveries.contains_key(&peer)
                         || (!credentials.contains_key(&peer)
                             && !trusted_devices.iter().any(|d| d.node_id == peer.to_hex())
                             && !credential_fallback)
@@ -4027,7 +5010,8 @@ async fn run_session(
                         let _ = command_tx.try_send(SessionCommand::ConnectPeer(peer));
                     }
                 }
-                if let Some(service) = &config.transfer {
+                #[cfg(feature = "agent-files")]
+                if let Some(service) = &files {
                     let (reconnect, jobs) = service.auto_due(
                         |peer, direction| {
                             let rights = authorizations.get(&peer).map(|(_, _, r)| *r.borrow());
@@ -4035,7 +5019,7 @@ async fn run_session(
                                 .get(&peer)
                                 .is_some_and(|(_, c)| c.close_reason().is_none())
                                 && peer_capabilities.get(&peer).is_some_and(|c| {
-                                    c & crate::node::core::protocol::CAP_AUTO_RESUME != 0
+                                    c & veytrane_node::capability::CAP_AUTO_RESUME != 0
                                 })
                                 && rights.is_some_and(|r| {
                                     r.outbound_authorized()
@@ -4060,24 +5044,9 @@ async fn run_session(
                         let connection = connection.clone();
                         let service = service.clone();
                         peer_tasks.spawn(async move {
-                            // Generation-owned rights abort the entire old continuation.
-                            // A receive RPC also needs inbound rights for its new Offer.
-                            if ticket.direction
-                                == crate::node::core::task_model::TaskDirection::Receive
-                            {
-                                let incoming = live.clone();
-                                let _ = live
-                                    .guard(
-                                        false,
-                                        incoming
-                                            .guard(true, service.auto_recover(&connection, ticket)),
-                                    )
-                                    .await;
-                            } else {
-                                let _ = live
-                                    .guard(false, service.auto_recover(&connection, ticket))
-                                    .await;
-                            }
+                            let _ = service
+                                .recover_with_authorization(&connection, ticket, live)
+                                .await;
                         });
                     }
                 }
@@ -4107,6 +5076,7 @@ async fn run_session(
                 for (peer, generation) in peers.expired_lookups(time::Instant::now()) {
                     let state = PeerLifecycle::Failed("目标离线或候选等待超时，请重试连接".into());
                     if peers.transition(peer, generation, state.clone()) {
+                        fresh_lookup_peers.remove(&peer);
                         for (id, rule) in &waiting_tunnels {
                             if rule.peer_node_id == peer.to_hex() {
                                 let _ = events
@@ -4129,6 +5099,14 @@ async fn run_session(
                         emit_peer_state(&events, peer, generation, state).await;
                     }
                 }
+                release_unused_recovery_networks(
+                    &mut recovery_networks,
+                    &connection_routes,
+                    &attempt_routes,
+                    &fresh_lookup_peers,
+                    &fast_recoveries,
+                )
+                .await;
             }
             Wake::Input(None) => session_shutdown = true,
             Wake::Shutdown => session_shutdown = true,
@@ -4217,7 +5195,8 @@ async fn run_session(
             }
             Wake::TunnelTask(None) => {}
         }
-        if !session_shutdown && let Some(service) = config.transfer.as_ref() {
+        #[cfg(feature = "agent-files")]
+        if !session_shutdown && let Some(service) = files.as_ref() {
             let ready_connections = connections
                 .iter()
                 .filter(|(peer, (_, connection))| {
@@ -4226,7 +5205,7 @@ async fn run_session(
                         .is_some_and(PeerLifecycle::outbound_authorized)
                         && connection.close_reason().is_none()
                         && (peer_capabilities.get(*peer).is_some_and(|caps| {
-                            caps & crate::node::core::protocol::CAP_FILE_TRANSFER != 0
+                            caps & veytrane_node::capability::CAP_FILE_TRANSFER != 0
                         }))
                 })
                 .map(|(peer, (_, connection))| (*peer, connection.clone()))
@@ -4275,6 +5254,12 @@ async fn run_session(
     for (_, (_, connection)) in connections.drain() {
         connection.close(0u32.into(), b"desktop session shutdown");
     }
+    primary_accept_tasks.abort_all();
+    while primary_accept_tasks.join_next().await.is_some() {}
+    for (_, retired) in recovery_networks.drain() {
+        retired.shutdown().await;
+    }
+    abort_all_peer_attempts(&mut peer_attempts).await;
     network.close();
     forward_streams.shutdown().await;
     session_tasks.abort_all();
@@ -4282,6 +5267,45 @@ async fn run_session(
     while peer_tasks.join_next().await.is_some() {}
     while session_tasks.join_next().await.is_some() {}
     let _ = time::timeout(Duration::from_secs(1), network.wait_idle()).await;
+}
+
+async fn request_peer_lookup(
+    client: &SignalingClient,
+    peer: NodeId,
+    recovery: &HashMap<NodeId, RecoveryNetwork>,
+) -> Result<()> {
+    match recovery.get(&peer) {
+        Some(entry) if !entry.network.local_candidates.is_empty() => {
+            client
+                .request_recovery_lookup(peer, &entry.network.local_candidates)
+                .await
+        }
+        _ => client.request_lookup(peer).await,
+    }
+}
+
+async fn release_unused_recovery_networks(
+    recovery: &mut HashMap<NodeId, RecoveryNetwork>,
+    connections: &HashMap<NodeId, NetworkRoute>,
+    attempts: &HashMap<(NodeId, u64), NetworkRoute>,
+    pending: &HashSet<NodeId>,
+    probing: &HashMap<NodeId, (u64, time::Instant)>,
+) {
+    let unused = recovery
+        .iter()
+        .filter(|(peer, entry)| {
+            !pending.contains(peer)
+                && !probing.contains_key(peer)
+                && !connections.values().any(|route| *route == entry.route)
+                && !attempts.values().any(|route| *route == entry.route)
+        })
+        .map(|(peer, _)| *peer)
+        .collect::<Vec<_>>();
+    for peer in unused {
+        if let Some(entry) = recovery.remove(&peer) {
+            entry.shutdown().await;
+        }
+    }
 }
 
 fn retire_peer_listeners(
@@ -4351,7 +5375,7 @@ async fn start_tunnel_rule(
     command_tx: &mpsc::Sender<SessionCommand>,
     events: &SessionEvents,
     policy: &TunnelServices,
-    stream_owner: &Arc<crate::tunnel::ForwardStreamOwner>,
+    stream_owner: &Arc<veytrane_tcp::ForwardStreamOwner>,
 ) {
     if running_tunnels.contains_key(&rule.id) {
         return;
@@ -4410,7 +5434,7 @@ async fn start_tunnel_rule(
     }
     if peer_capabilities
         .get(&peer)
-        .is_some_and(|capabilities| capabilities & crate::node::core::protocol::CAP_TCP_TUNNEL == 0)
+        .is_some_and(|capabilities| capabilities & veytrane_node::capability::CAP_TCP_TUNNEL == 0)
     {
         let _ = events
             .send(SessionEvent::TunnelState {
@@ -4477,7 +5501,7 @@ async fn start_tunnel_rule(
     let task_rule_id = rule_id.clone();
     let stream_owner = stream_owner.clone();
     tunnel_tasks.spawn(async move {
-        let forward = crate::tunnel::forward_with_owner(
+        let forward = veytrane_tcp::forward_with_owner(
             listener,
             rule.target,
             connection_updates,
@@ -4488,7 +5512,7 @@ async fn start_tunnel_rule(
                 let service_id = service_id.clone();
                 async move {
                     let stream = crate::node::core::services::open_tcp(&connection, &service_id).await?;
-                    crate::tunnel::bridge_tcp(tcp, stream.send, stream.recv).await
+                    veytrane_tcp::bridge_tcp(tcp, stream.send, stream.recv).await
                 }
             },
         );
@@ -4591,7 +5615,8 @@ fn start_signal_connect(
             candidates,
             signal_tls.as_ref(),
         )
-        .await;
+        .await
+        .map(Box::new);
         let _ = inputs
             .send(SessionInput::SignalConnected { generation, result })
             .await;
@@ -4687,13 +5712,14 @@ fn recoverable_transport_close(reason: &quinn::ConnectionError) -> bool {
 }
 
 async fn accept_incoming_loop(
+    route: NetworkRoute,
     endpoint: quinn::Endpoint,
     family: AddressFamily,
     inputs: mpsc::Sender<SessionInput>,
 ) {
     while let Some(incoming) = endpoint.accept().await {
         if inputs
-            .send(SessionInput::Incoming(family, Box::new(incoming)))
+            .send(SessionInput::Incoming(route, family, Box::new(incoming)))
             .await
             .is_err()
         {
@@ -4718,6 +5744,44 @@ struct AttemptOptions {
     capabilities: u64,
 }
 
+struct AttemptPath {
+    route: NetworkRoute,
+    path: NetworkPath,
+    candidates: Vec<SocketAddr>,
+}
+
+fn peer_attempt_paths(
+    route: NetworkRoute,
+    network: &DesktopNetwork,
+    primary: Option<(NetworkRoute, &DesktopNetwork)>,
+    candidates: &[Candidate],
+) -> Vec<AttemptPath> {
+    let mut paths = Vec::new();
+    for path in &network.paths {
+        let candidates = path.reachable_candidates(candidates);
+        if !candidates.is_empty() {
+            paths.push(AttemptPath {
+                route,
+                path: path.clone(),
+                candidates,
+            });
+        }
+    }
+    if let Some((primary_route, primary)) = primary {
+        for path in &primary.paths {
+            let candidates = path.reachable_candidates(candidates);
+            if !candidates.is_empty() {
+                paths.push(AttemptPath {
+                    route: primary_route,
+                    path: path.clone(),
+                    candidates,
+                });
+            }
+        }
+    }
+    paths
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn start_peer_attempt(
     peer: NodeId,
@@ -4725,18 +5789,20 @@ async fn start_peer_attempt(
     token: PunchToken,
     local_node: NodeId,
     identity: Identity,
+    route: NetworkRoute,
     network: &DesktopNetwork,
+    primary: Option<(NetworkRoute, &DesktopNetwork)>,
     events: &SessionEvents,
     inputs: &mpsc::Sender<SessionInput>,
     semaphore: &Arc<Semaphore>,
     peers: &mut PeerRegistry,
-    pending_inbound: &mut HashMap<(NodeId, u64), mpsc::Sender<quinn::Incoming>>,
-    tasks: &mut JoinSet<()>,
+    pending_inbound: &mut HashMap<(NodeId, u64), mpsc::Sender<(NetworkRoute, quinn::Incoming)>>,
+    punch: PunchConfig,
     auth: AuthContext,
     verifier: Option<RemoteVerifier>,
     options: AttemptOptions,
     password: Option<SecretPassword>,
-) -> Option<(u64, tokio::task::AbortHandle)> {
+) -> Option<ActivePeerAttempt> {
     if peer == local_node {
         return None;
     }
@@ -4774,7 +5840,23 @@ async fn start_peer_attempt(
         .into_iter()
         .filter(|candidate| candidate.kind != CandidateKind::Relay)
         .collect::<Vec<_>>();
-    let reachable = network.reachable_candidates(&filtered);
+    let primary_route = primary.map(|(route, _)| route);
+    let paths = peer_attempt_paths(route, network, primary, &filtered);
+    for path in &paths {
+        let route_kind = if primary_route.is_none() || primary_route == Some(path.route) {
+            "primary"
+        } else {
+            "recovery"
+        };
+        udp_diag::session_attempt_path(
+            peer,
+            generation,
+            route_kind,
+            path.route,
+            path.path.local_addr,
+            &path.candidates,
+        );
+    }
     let _ = events
         .send(SessionEvent::PeerCandidates {
             peer,
@@ -4792,16 +5874,15 @@ async fn start_peer_attempt(
                 peer.short(),
                 filtered.iter().filter(|c| c.addr.is_ipv6()).count(),
                 filtered.iter().filter(|c| c.addr.is_ipv4()).count(),
-                network
-                    .paths
+                paths
                     .iter()
-                    .map(|p| p.family.to_string())
+                    .map(|attempt| format!("{}:{}", attempt.route, attempt.path.family))
                     .collect::<Vec<_>>()
                     .join(" / ")
             ),
         })
         .await;
-    if reachable.is_empty() && network.relay.is_none() {
+    if paths.is_empty() && network.relay.is_none() {
         let detail = "对端候选地址与本机 UDP 地址族不匹配".to_owned();
         peers.transition(peer, generation, PeerLifecycle::Failed(detail.clone()));
         emit_peer_state(
@@ -4833,23 +5914,21 @@ async fn start_peer_attempt(
         }));
         relay
     });
-    let paths: Vec<_> = network
-        .paths
-        .iter()
-        .filter_map(|path| {
-            let candidates = path.reachable_candidates(&filtered);
-            (!candidates.is_empty()).then(|| (path.clone(), candidates))
-        })
-        .collect();
-    let attempt = tasks.spawn(async move {
+    let progress = AttemptProgress::default();
+    let task_progress = progress.clone();
+    let (cancel, cancelled) = watch::channel(false);
+    let join = tokio::spawn(async move {
+        let mut reporting_cancel = cancelled.clone();
         let result = run_peer_attempt(
             peer,
             generation,
             local_node,
             identity,
+            route,
             paths,
             relay,
             token,
+            punch,
             inbound_rx,
             permit,
             input_sender.clone(),
@@ -4857,19 +5936,27 @@ async fn start_peer_attempt(
             verifier,
             options,
             password,
+            task_progress,
+            cancelled,
         )
         .await;
         if let Err(detail) = result {
-            let _ = input_sender
-                .send(SessionInput::PeerFailed {
-                    peer,
-                    generation,
-                    detail,
-                })
-                .await;
+            tokio::select! {
+                biased;
+                _ = wait_for_attempt_cancel(Some(&mut reporting_cancel)) => {}
+                _ = input_sender.send(SessionInput::PeerFailed { peer, generation, detail }) => {}
+            }
         }
     });
-    Some((generation, attempt))
+    let abort = join.abort_handle();
+    Some(ActivePeerAttempt {
+        generation,
+        token,
+        progress,
+        cancel: Some(cancel),
+        abort,
+        join: Some(join),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4878,25 +5965,32 @@ async fn run_peer_attempt(
     generation: u64,
     local_node: NodeId,
     identity: Identity,
-    paths: Vec<(NetworkPath, Vec<SocketAddr>)>,
+    route: NetworkRoute,
+    paths: Vec<AttemptPath>,
     relay: Option<crate::relay::client::Fallback>,
     token: PunchToken,
-    inbound: mpsc::Receiver<quinn::Incoming>,
+    punch: PunchConfig,
+    inbound: mpsc::Receiver<(NetworkRoute, quinn::Incoming)>,
     _pending_permit: tokio::sync::OwnedSemaphorePermit,
     inputs: mpsc::Sender<SessionInput>,
     auth: AuthContext,
     verifier: Option<RemoteVerifier>,
     options: AttemptOptions,
     password: Option<SecretPassword>,
+    progress: AttemptProgress,
+    mut cancel: watch::Receiver<bool>,
 ) -> std::result::Result<(), String> {
-    let _ = inputs
-        .send(SessionInput::PeerProgress {
+    tokio::select! {
+        biased;
+        _ = wait_for_attempt_cancel(Some(&mut cancel)) => return Ok(()),
+        _ = inputs.send(SessionInput::PeerProgress {
             peer,
             generation,
             state: PeerLifecycle::Authenticating,
-        })
-        .await;
-    let guard = race_peer_paths(
+        }) => {}
+    }
+    let (selected_route, guard) = race_peer_paths_observed(
+        route,
         paths,
         token,
         peer,
@@ -4905,11 +5999,27 @@ async fn run_peer_attempt(
         identity,
         inbound,
         relay.clone(),
+        punch,
+        Some(progress.clone()),
+        Some(cancel),
     )
     .await
     .map_err(|error| error.to_string())?;
+    if !progress.begin_transport() {
+        return Ok(());
+    }
     finish_peer_transport(
-        peer, generation, local_node, guard, relay, inputs, auth, verifier, options, password,
+        peer,
+        generation,
+        local_node,
+        guard,
+        relay,
+        inputs,
+        auth,
+        verifier,
+        options,
+        password,
+        Some(selected_route),
     )
     .await
 }
@@ -4926,6 +6036,7 @@ async fn finish_peer_transport(
     verifier: Option<RemoteVerifier>,
     options: AttemptOptions,
     password: Option<SecretPassword>,
+    route: Option<NetworkRoute>,
 ) -> std::result::Result<(), String> {
     let connection = guard.connection();
 
@@ -4981,6 +6092,7 @@ async fn finish_peer_transport(
     }
     inputs
         .send(SessionInput::PeerConnected {
+            route,
             peer,
             generation,
             capabilities,
@@ -4999,7 +6111,9 @@ fn transport_can_publish(
     connection: &quinn::Connection,
 ) -> bool {
     if !peers.is_current(peer, generation)
-        || peers.state(peer).is_some_and(PeerLifecycle::is_connected)
+        || !peers
+            .state(peer)
+            .is_some_and(|state| state.is_active() && !state.is_connected())
     {
         connection.close(0u32.into(), b"duplicate or stale peer generation");
         false
@@ -5009,32 +6123,77 @@ fn transport_can_publish(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(all(test, feature = "node"))]
 async fn race_peer_paths(
-    paths: Vec<(NetworkPath, Vec<SocketAddr>)>,
+    route: NetworkRoute,
+    paths: Vec<AttemptPath>,
     token: PunchToken,
     peer: NodeId,
     generation: u64,
     local: NodeId,
     identity: Identity,
-    mut inbound: mpsc::Receiver<quinn::Incoming>,
+    inbound: mpsc::Receiver<(NetworkRoute, quinn::Incoming)>,
     relay: Option<crate::relay::client::Fallback>,
-) -> Result<ConnectionGuard> {
+) -> Result<(NetworkRoute, ConnectionGuard)> {
+    race_peer_paths_observed(
+        route,
+        paths,
+        token,
+        peer,
+        generation,
+        local,
+        identity,
+        inbound,
+        relay,
+        PEER_PUNCH_CONFIG,
+        None,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn race_peer_paths_observed(
+    route: NetworkRoute,
+    paths: Vec<AttemptPath>,
+    token: PunchToken,
+    peer: NodeId,
+    generation: u64,
+    local: NodeId,
+    identity: Identity,
+    mut inbound: mpsc::Receiver<(NetworkRoute, quinn::Incoming)>,
+    relay: Option<crate::relay::client::Fallback>,
+    punch: PunchConfig,
+    progress: Option<AttemptProgress>,
+    cancel: Option<watch::Receiver<bool>>,
+) -> Result<(NetworkRoute, ConnectionGuard)> {
+    let mut cancel = cancel;
     let initiator = should_initiate_quic(local, peer);
     // Registration is synchronous and per path, before awaiting probes or any incoming connection.
     let mut routes = Vec::new();
-    for (path, candidates) in paths {
+    for AttemptPath {
+        route,
+        path,
+        candidates,
+    } in paths
+    {
         let receiver = path
             .punch_socket
             .register_peer_probe(&token, peer, generation)?;
-        routes.push((path, candidates, receiver));
+        routes.push((route, path, candidates, receiver));
+    }
+    if cancel.as_ref().is_some_and(|cancel| *cancel.borrow()) {
+        return Err(Error::Transport("peer attempt superseded".into()));
     }
     if initiator {
         let mut tasks = JoinSet::new();
         let has_v6 = routes
             .iter()
-            .any(|(p, _, _)| p.family == AddressFamily::Ipv6);
-        for (path, candidates, mut receiver) in routes {
+            .any(|(_, path, _, _)| path.family == AddressFamily::Ipv6);
+        for (path_route, path, candidates, mut receiver) in routes {
             let identity = identity.clone();
+            let path_local = path.local_addr;
+            let path_progress = progress.clone();
             tasks.spawn(async move {
                 if has_v6 && path.family == AddressFamily::Ipv4 {
                     time::sleep(crate::net::race::FAMILY_STAGGER).await;
@@ -5042,7 +6201,14 @@ async fn race_peer_paths(
                 let remote = if path.family == AddressFamily::Ipv6 {
                     match time::timeout(
                         crate::net::race::FAMILY_STAGGER,
-                        punch_candidates(&path.punch_socket, &mut receiver, &candidates, &token),
+                        punch_candidates(
+                            &path.punch_socket,
+                            &mut receiver,
+                            &candidates,
+                            &token,
+                            punch,
+                            path_progress.as_ref(),
+                        ),
                     )
                     .await
                     {
@@ -5050,7 +6216,15 @@ async fn race_peer_paths(
                         _ => candidates[0], // IPv6 QUIC still verifies NodeId/TLS; a probe is optional.
                     }
                 } else {
-                    punch_candidates(&path.punch_socket, &mut receiver, &candidates, &token).await?
+                    punch_candidates(
+                        &path.punch_socket,
+                        &mut receiver,
+                        &candidates,
+                        &token,
+                        punch,
+                        path_progress.as_ref(),
+                    )
+                    .await?
                 };
                 let mut ordered = vec![remote];
                 for candidate in candidates {
@@ -5062,30 +6236,95 @@ async fn race_peer_paths(
                 for (index, remote) in ordered.into_iter().enumerate() {
                     let identity = identity.clone();
                     let endpoint = path.endpoint.clone();
+                    let dial_progress = path_progress.clone();
                     dials.spawn(async move {
                         time::sleep(crate::net::race::CANDIDATE_STAGGER * index as u32).await;
-                        time::timeout(
+                        udp_diag::session_quic(
+                            peer,
+                            generation,
+                            path_route,
+                            "dial",
+                            "start",
+                            Some(path_local),
+                            Some(remote),
+                        );
+                        let result = time::timeout(
                             crate::net::race::PATH_TIMEOUT,
                             PreparedTransport::dial(&endpoint, remote, &identity, peer),
                         )
                         .await
                         .map_err(|_| {
                             Error::Transport(format!("{remote} authenticated path timeout"))
-                        })?
+                        })
+                        .and_then(|result| result);
+                        if result.is_ok()
+                            && dial_progress
+                                .as_ref()
+                                .is_some_and(|progress| !progress.begin_transport())
+                        {
+                            return Err(Error::Transport(
+                                "peer attempt superseded after authenticated QUIC".into(),
+                            ));
+                        }
+                        udp_diag::session_quic(
+                            peer,
+                            generation,
+                            path_route,
+                            "dial",
+                            if result.is_ok() { "ready" } else { "failed" },
+                            Some(path_local),
+                            Some(remote),
+                        );
+                        result
                     });
                 }
-                crate::net::race::select_prepared(dials).await
+                crate::net::race::select_prepared(dials)
+                    .await
+                    .map(|prepared| (path_route, prepared))
             });
         }
         if let Some(relay) = relay {
-            tasks.spawn(async move { relay.prepare(identity, peer, token).await });
+            tasks.spawn(async move {
+                udp_diag::session_quic(
+                    peer,
+                    generation,
+                    route,
+                    "relay_prepare",
+                    "start",
+                    None,
+                    None,
+                );
+                let result = relay
+                    .prepare(identity, peer, token)
+                    .await
+                    .map(|prepared| (route, prepared));
+                udp_diag::session_quic(
+                    peer,
+                    generation,
+                    route,
+                    "relay_prepare",
+                    if result.is_ok() { "ready" } else { "failed" },
+                    None,
+                    None,
+                );
+                result
+            });
         }
-        return crate::net::race::finish_prepared_guard(tasks).await;
+        return finish_routed_prepared(tasks, cancel.as_mut()).await;
     }
     let mut probes = JoinSet::new();
-    for (path, candidates, mut receiver) in routes {
+    for (_, path, candidates, mut receiver) in routes {
+        let progress = progress.clone();
         probes.spawn(async move {
-            let _ = punch_candidates(&path.punch_socket, &mut receiver, &candidates, &token).await;
+            let _ = punch_candidates(
+                &path.punch_socket,
+                &mut receiver,
+                &candidates,
+                &token,
+                punch,
+                progress.as_ref(),
+            )
+            .await;
             // Retain the token/source route even after a successful probe; Quinn's
             // incoming event is routed later by the generation-fenced actor.
             std::future::pending::<()>().await;
@@ -5096,7 +6335,23 @@ async fn race_peer_paths(
     let has_relay = relay.is_some();
     if let Some(relay) = relay {
         let relay_identity = identity.clone();
-        authentication.spawn(async move { relay.wait(relay_identity, peer, token).await });
+        authentication.spawn(async move {
+            udp_diag::session_quic(peer, generation, route, "relay_wait", "start", None, None);
+            let result = relay
+                .wait(relay_identity, peer, token)
+                .await
+                .map(|winner| (route, winner));
+            udp_diag::session_quic(
+                peer,
+                generation,
+                route,
+                "relay_wait",
+                if result.is_ok() { "ready" } else { "failed" },
+                None,
+                None,
+            );
+            result
+        });
     }
     let deadline = time::sleep(if has_relay {
         crate::relay::RELAY_FALLBACK_DELAY
@@ -5110,15 +6365,49 @@ async fn race_peer_paths(
     let result = loop {
         tokio::select! {
             incoming = inbound.recv() => {
-                let Some(incoming) = incoming else { break Err(Error::Transport("incoming generation retired".into())); };
+                let Some((incoming_route, incoming)) = incoming else { break Err(Error::Transport("incoming generation retired".into())); };
                 if authentication.len() >= MAX_CANDIDATES { incoming.refuse(); continue; }
+                let remote = incoming.remote_address();
+                udp_diag::session_quic(
+                    peer,
+                    generation,
+                    incoming_route,
+                    "accept",
+                    "start",
+                    None,
+                    Some(remote),
+                );
                 let identity = identity.clone();
+                let progress = progress.clone();
                 authentication.spawn(async move {
-                    authenticate_incoming(incoming, &identity, peer).await.map(ConnectionGuard::new).map_err(Error::Transport)
+                    let result = authenticate_incoming(incoming, &identity, peer)
+                        .await
+                        .map(|connection| (incoming_route, ConnectionGuard::new(connection)))
+                        .map_err(Error::Transport);
+                    if result.is_ok()
+                        && progress.as_ref().is_some_and(|progress| !progress.begin_transport())
+                    {
+                        return Err(Error::Transport(
+                            "peer attempt superseded after authenticated incoming QUIC".into(),
+                        ));
+                    }
+                    udp_diag::session_quic(
+                        peer,
+                        generation,
+                        incoming_route,
+                        "accept",
+                        if result.is_ok() { "ready" } else { "failed" },
+                        None,
+                        Some(remote),
+                    );
+                    result
                 });
             }
             result = authentication.join_next(), if !authentication.is_empty() => {
                 if let Some(Ok(Ok(winner))) = result { break Ok(winner); }
+            }
+            _ = wait_for_attempt_cancel(cancel.as_mut()) => {
+                break Err(Error::Transport("peer attempt superseded".into()));
             }
             _ = &mut deadline => break Err(Error::Transport("all incoming paths timed out".into())),
         }
@@ -5130,23 +6419,69 @@ async fn race_peer_paths(
     result
 }
 
+async fn finish_routed_prepared(
+    mut tasks: JoinSet<Result<(NetworkRoute, PreparedTransport)>>,
+    mut cancel: Option<&mut watch::Receiver<bool>>,
+) -> Result<(NetworkRoute, ConnectionGuard)> {
+    let mut failures = Vec::new();
+    let selected = loop {
+        tokio::select! {
+            joined = tasks.join_next() => match joined {
+                Some(Ok(Ok(selected))) => break Some(selected),
+                Some(Ok(Err(error))) => failures.push(error.to_string()),
+                Some(Err(error)) => failures.push(error.to_string()),
+                None => break None,
+            },
+            _ = wait_for_attempt_cancel(cancel.as_deref_mut()) => {
+                tasks.abort_all();
+                while tasks.join_next().await.is_some() {}
+                return Err(Error::Transport("peer attempt superseded".into()));
+            }
+        }
+    };
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+    let (route, selected) = selected.ok_or_else(|| {
+        Error::Transport(format!("no authenticated path: {}", failures.join("; ")))
+    })?;
+    let guard = time::timeout(crate::net::race::PATH_TIMEOUT, selected.finish())
+        .await
+        .map_err(|_| Error::Transport("selected identity handshake timed out".into()))??;
+    let connection = guard.connection();
+    tracing::info!(
+        route,
+        path_kind = if guard.is_relay() { "relay" } else { "direct" },
+        family = %AddressFamily::of(connection.remote_address()),
+        remote = %connection.remote_address(),
+        "authenticated winner transport"
+    );
+    Ok((route, guard))
+}
+
 async fn punch_candidates(
     socket: &crate::transport::quic::PunchSocketHandle,
     events: &mut crate::transport::quic::PunchProbeReceiver,
     candidates: &[SocketAddr],
     token: &PunchToken,
+    config: PunchConfig,
+    progress: Option<&AttemptProgress>,
 ) -> Result<SocketAddr> {
     if candidates.len() > MAX_CANDIDATES {
         return Err(Error::Transport("对端候选地址超过桌面连接上限".into()));
     }
-    for attempt in 0..PEER_PUNCH_CONFIG.attempts {
+    for attempt in 0..config.attempts {
         for candidate in candidates {
             if let Err(error) = socket.send_probe_to(token, *candidate).await {
                 debug!(%candidate, %error, attempt, "发送桌面打洞探测包失败");
             }
         }
-        match time::timeout(PEER_PUNCH_CONFIG.interval, events.recv()).await {
+        match time::timeout(config.interval, events.recv()).await {
             Ok(Some(source)) => {
+                if progress.is_some_and(|progress| !progress.receive_punch()) {
+                    return Err(Error::Transport(
+                        "peer attempt superseded during punching".into(),
+                    ));
+                }
                 // The first outbound probe may predate the remote token registration.
                 // Reply to the validated actual source before stopping our probe loop.
                 socket.send_probe_to(token, source).await?;
@@ -5162,7 +6497,7 @@ async fn punch_candidates(
     )))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "node"))]
 async fn authenticate_outgoing(
     endpoint: &quinn::Endpoint,
     remote: SocketAddr,
@@ -5252,5 +6587,5 @@ fn test_verifier() -> RemoteVerifier {
         .clone()
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "node"))]
 mod tests;

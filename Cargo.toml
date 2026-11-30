@@ -10,43 +10,82 @@ keywords = ["p2p", "nat-traversal", "quic", "file-transfer", "tunnel"]
 categories = ["network-programming"]
 license = "MIT"
 
+[workspace]
+members = [
+    "apps/web-management",
+    "crates/veytrane-desktop-ui",
+    "crates/veytrane-files",
+    "crates/veytrane-http-auth",
+    "crates/veytrane-management",
+    "crates/veytrane-node",
+    "crates/veytrane-speed",
+    "crates/veytrane-tcp",
+    "crates/veytrane-transport",
+]
+default-members = ["."]
+resolver = "3"
+
 [features]
-default = ["node"]
-sub2api-client = ["node"]
-sub2api-gateway = ["node"]
-node = [
-    "dep:argon2",
-    "dep:hmac",
+default = ["agent-standard"]
+node-speed = ["dep:veytrane-speed", "veytrane-speed/node-runtime"]
+node-runtime = [
+    "dep:veytrane-node",
+    "veytrane-node/remote-auth",
+    "veytrane-tcp/node-runtime",
+    "veytrane-transport/private-storage",
     "dep:sha2",
-    "dep:getrandom",
-    "dep:dirs",
-    "dep:cap-std",
-    "dep:cap-fs-ext",
-    "dep:unicode-normalization",
-    "dep:rustix",
     "dep:windows-sys",
 ]
-gui = [
-    "node",
+sub2api-client = ["sub2api-runtime"]
+sub2api-gateway = ["sub2api-runtime"]
+sub2api-runtime = ["node-runtime", "dep:dirs"]
+live = ["node-runtime", "dep:axum", "dep:reqwest", "dep:dirs"]
+node = ["agent-full", "standalone-files", "sub2api-runtime"]
+agent-standard = ["agent-base", "agent-web", "node-cli"]
+agent-full = ["agent-standard", "agent-files", "veytrane-web-management/files"]
+agent-base = ["node-runtime", "node-speed", "dep:veytrane-management"]
+agent-files = ["agent-base", "dep:veytrane-files", "veytrane-files/node-runtime"]
+agent-web = ["agent-base", "dep:veytrane-web-management"]
+node-cli = ["agent-base", "agent-web", "veytrane-files?/cli"]
+standalone = [
+    "dep:veytrane-http-auth",
+    "dep:veytrane-speed",
+    "dep:veytrane-tcp",
+    "dep:axum",
+    "signaling-server",
+    "veytrane-transport/legacy-control",
+]
+standalone-files = ["standalone", "dep:veytrane-files", "veytrane-files/legacy"]
+signaling-server = ["dep:rusqlite", "veytrane-transport/signal-tls-server"]
+gui = ["agent-standard", "desktop-client"]
+desktop-files = ["desktop-client", "dep:veytrane-files", "veytrane-files/desktop"]
+desktop-client = [
+    "dep:veytrane-desktop-ui",
+    "dep:veytrane-management",
+    "dep:veytrane-node",
     "dep:gpui",
-    "dep:unicode-segmentation",
     "dep:raw-window-handle",
     "dep:tray-icon",
     "dep:ksni",
     "dep:x11rb",
     "dep:objc2",
+    "dep:windows-sys",
 ]
 
 [dependencies]
+veytrane-desktop-ui = { path = "crates/veytrane-desktop-ui", optional = true }
+veytrane-files = { path = "crates/veytrane-files", optional = true }
+veytrane-http-auth = { path = "crates/veytrane-http-auth", optional = true }
+veytrane-management = { path = "crates/veytrane-management", optional = true }
+veytrane-node = { path = "crates/veytrane-node", optional = true }
+veytrane-speed = { path = "crates/veytrane-speed", default-features = false, optional = true }
+veytrane-tcp = { path = "crates/veytrane-tcp", optional = true }
+veytrane-transport = { path = "crates/veytrane-transport", features = ["signal-tls"] }
+veytrane-web-management = { path = "apps/web-management", optional = true }
 socket2 = "0.6.5"
-rusqlite = { version = "=0.37.0", features = ["bundled"] }
-argon2 = { version = "=0.5.3", optional = true }
-hmac = { version = "=0.12.1", optional = true }
+rusqlite = { version = "=0.37.0", features = ["bundled"], optional = true }
 sha2 = { version = "=0.10.9", optional = true }
 zeroize = { version = "1.8", features = ["derive"] }
-tokio-rustls = { version = "=0.26.5", default-features = false, features = ["ring", "tls12", "logging"] }
-webpki-roots = "=1.0.9"
-getrandom = { version = "0.4", optional = true }
 blake3 = "1.8.7"
 clap = { version = "4.6.7", features = ["derive"] }
 ed25519-dalek = "3.0.0"
@@ -65,33 +104,40 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 gpui = { version = "=0.2.2", optional = true }
 dirs = { version = "=5.0.1", optional = true }
 serde_json = "=1.0.151"
-axum = "=0.8.9"
-unicode-segmentation = { version = "1.13.3", optional = true }
-cap-std = { version = "=3.4.6", optional = true }
-cap-fs-ext = { version = "=3.4.6", optional = true }
+axum = { version = "=0.8.9", optional = true }
+reqwest = { version = "=0.13.5", default-features = false, optional = true }
 raw-window-handle = { version = "=0.6.2", optional = true }
-unicode-normalization = { version = "=0.1.25", optional = true }
 
 [build-dependencies]
 embed-resource = "=3.0.11"
 
 [dev-dependencies]
+rusqlite = { version = "=0.37.0", features = ["bundled"] }
 tower = { version = "=0.5.3", features = ["util"] }
+veytrane-files = { path = "crates/veytrane-files", features = ["test-support"] }
+veytrane-node = { path = "crates/veytrane-node", features = ["test-support"] }
+veytrane-speed = { path = "crates/veytrane-speed", default-features = false, features = ["test-support"] }
+veytrane-transport = { path = "crates/veytrane-transport", features = ["test-support", "signal-tls-server"] }
 
 [[bin]]
 name = "p2p-desktop"
 path = "src/bin/p2p-desktop.rs"
-required-features = ["gui"]
+required-features = ["desktop-client"]
 
 [[bin]]
 name = "p2p-agent"
 path = "src/bin/p2p-agent.rs"
-required-features = ["node"]
+required-features = ["agent-base"]
+
+[[bin]]
+name = "p2p_file"
+path = "src/main.rs"
+required-features = ["standalone"]
 
 [[bin]]
 name = "p2p-node"
 path = "src/bin/p2p-node.rs"
-required-features = ["node"]
+required-features = ["node-cli"]
 
 [[bin]]
 name = "sub2api-client"
@@ -106,10 +152,29 @@ required-features = ["sub2api-gateway"]
 [[example]]
 name = "sub2api-client-harness"
 path = "examples/sub2api-client-harness.rs"
-required-features = ["node"]
+required-features = ["sub2api-runtime"]
 
-[target."cfg(unix)".dependencies]
-rustix = { version = "=1.1.5", features = ["fs", "process"], optional = true }
+[[bin]]
+name = "live-viewer"
+path = "src/bin/live-viewer.rs"
+required-features = ["live"]
+
+[[bin]]
+name = "live-gateway"
+path = "src/bin/live-gateway.rs"
+required-features = ["live"]
+
+[[test]]
+name = "ipv6_cli_send"
+required-features = ["standalone-files"]
+
+[[test]]
+name = "issue3_chunk_size_before_alloc"
+required-features = ["standalone-files"]
+
+[[test]]
+name = "signaling_tls_cli"
+required-features = ["standalone"]
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 tray-icon = { version = "=0.24.1", default-features = false, optional = true }
