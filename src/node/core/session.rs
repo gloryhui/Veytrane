@@ -9,7 +9,7 @@ use std::sync::{
     atomic::{AtomicU8, Ordering},
 };
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
@@ -37,12 +37,12 @@ use crate::transport::quic::{
     ACCEPT_FIRST_BI_STREAM_TIMEOUT, APPLICATION_HANDSHAKE_TIMEOUT, ChannelBinding,
     QUIC_HANDSHAKE_TIMEOUT,
 };
-
 use crate::discovery::short_id::ShortId;
 use crate::node::core::remote_auth::{
     AuthContext, RemoteAuthorization, RemoteVerifier, SecretPassword,
 };
 use veytrane_node::operation_id::TaskId;
+use veytrane_node::wire::NegotiationTrace;
 
 use crate::node::core::network_state::{
     BeginPeerAttempt, DEFAULT_MAX_PEERS, MAX_PEER_CAPACITY, MAX_PENDING_PEERS, NetworkLifecycle,
@@ -6389,12 +6389,28 @@ async fn finish_peer_transport(
         "node_negotiate_responder"
     };
     log_stage(negotiation, "start");
-    let capabilities = veytrane_node::wire::negotiate_with_progress(
+    let started = Instant::now();
+    let trace_route = route.filter(|_| udp_diag::enabled());
+    let trace = |event: NegotiationTrace| {
+        if let Some(route) = trace_route {
+            udp_diag::session_quic_negotiation(
+                peer,
+                generation,
+                route,
+                initiator,
+                started.elapsed(),
+                event,
+            );
+        }
+    };
+    let trace_sink = trace_route.map(|_| &trace as &(dyn Fn(NegotiationTrace) + Sync));
+    let capabilities = veytrane_node::wire::negotiate_with_trace(
         connection,
         initiator,
         options.capabilities,
         options.negotiation_timeout,
         |message| log_stage(message, "ready"),
+        trace_sink,
     )
     .await;
     log_stage(
@@ -6441,7 +6457,12 @@ async fn finish_peer_transport(
     let authorization = match authorization {
         Ok(authorization) => authorization,
         Err(error) => {
-            connection.close(3u32.into(), b"remote authorization failed");
+            NegotiationTrace::close(
+                connection,
+                trace_sink,
+                "remote_authorization_failed",
+                b"remote authorization failed",
+            );
             return Err(error.to_string());
         }
     };

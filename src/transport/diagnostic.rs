@@ -171,7 +171,7 @@ pub(crate) fn configured() -> bool {
     SINK.get().is_some()
 }
 
-fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     let Some(slot) = SINK.get() else {
         return false;
     };
@@ -435,6 +435,45 @@ pub fn session_quic(
         optional_addr(local),
         optional_addr(remote)
     ));
+}
+
+#[cfg(feature = "node-runtime")]
+pub(crate) fn session_quic_negotiation(
+    peer: NodeId,
+    generation: u64,
+    route: u64,
+    initiator: bool,
+    elapsed: Duration,
+    trace: veytrane_node::wire::NegotiationTrace,
+) {
+    if !enabled() {
+        return;
+    }
+
+    #[derive(serde::Serialize)]
+    struct Record {
+        ts_unix_ms: u128,
+        event: &'static str,
+        peer: String,
+        generation: u64,
+        route: u64,
+        initiator: bool,
+        elapsed_us: u128,
+        trace: veytrane_node::wire::NegotiationTrace,
+    }
+
+    if let Ok(line) = serde_json::to_string(&Record {
+        ts_unix_ms: timestamp_ms(),
+        event: "session_quic_negotiation",
+        peer: peer.to_hex(),
+        generation,
+        route,
+        initiator,
+        elapsed_us: elapsed.as_micros(),
+        trace,
+    }) {
+        write_record(line);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

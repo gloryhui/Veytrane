@@ -10,6 +10,10 @@ use veytrane_transport::raw_frame::{read_raw_frame_limited, write_raw_frame_limi
 
 use crate::capability;
 
+mod negotiation_trace;
+pub use negotiation_trace::NegotiationTrace;
+use negotiation_trace::{StreamRelease, TraceSink, TracedStream, frame_result};
+
 pub const MAGIC: &[u8; 5] = b"P2PN\x01";
 pub const VERSION: u16 = 2;
 pub const MAX_FRAME_BYTES: u32 = 64 * 1024;
@@ -245,7 +249,7 @@ async fn exchange<S: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
     recv: &mut R,
     local: u64,
 ) -> Result<u64> {
-    exchange_with_progress(send, recv, local, |_| {}).await
+    exchange_with_progress(send, recv, local, |_| {}, None).await
 }
 
 async fn exchange_with_progress<S: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
@@ -253,33 +257,68 @@ async fn exchange_with_progress<S: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
     recv: &mut R,
     local: u64,
     progress: impl Fn(&'static str),
+    trace: Option<(TraceSink<'_>, u64)>,
 ) -> Result<u64> {
     if local & REQUIRED != REQUIRED {
         return Err(invalid("本机缺少必需节点安全能力"));
     }
-    write(
-        send,
-        &NodeFrame::new(
-            0,
-            NodeMessage::Hello {
-                capabilities: local,
-            },
-        ),
-    )
-    .await?;
+    let hello = NodeFrame::new(
+        0,
+        NodeMessage::Hello {
+            capabilities: local,
+        },
+    );
+    write_negotiation(send, &hello, trace, "hello_write").await?;
     progress("hello_sent");
-    let remote = match read(recv).await?.message {
+    let remote = match read_negotiation(recv, trace, "hello_read").await?.message {
         NodeMessage::Hello { capabilities } if capabilities & REQUIRED == REQUIRED => capabilities,
         _ => return Err(invalid("对端缺少必需节点安全能力或协商顺序错误")),
     };
     progress("hello_received");
-    write(send, &NodeFrame::new(0, NodeMessage::Ready)).await?;
+    write_negotiation(
+        send,
+        &NodeFrame::new(0, NodeMessage::Ready),
+        trace,
+        "ready_write",
+    )
+    .await?;
     progress("ready_sent");
-    if read(recv).await?.message != NodeMessage::Ready {
+    if read_negotiation(recv, trace, "ready_read").await?.message != NodeMessage::Ready {
         return Err(invalid("节点能力确认顺序错误"));
     }
     progress("ready_received");
     Ok(local & remote)
+}
+
+async fn write_negotiation<W: AsyncWrite + Unpin>(
+    send: &mut W,
+    frame: &NodeFrame,
+    trace: Option<(TraceSink<'_>, u64)>,
+    operation: &'static str,
+) -> Result<()> {
+    if let Some((sink, stream_id)) = trace {
+        let mut traced = TracedStream::new(send, sink, stream_id, operation);
+        let result = write(&mut traced, frame).await;
+        traced.record(frame_result(&result), 0, None);
+        result
+    } else {
+        write(send, frame).await
+    }
+}
+
+async fn read_negotiation<R: AsyncRead + Unpin>(
+    recv: &mut R,
+    trace: Option<(TraceSink<'_>, u64)>,
+    operation: &'static str,
+) -> Result<NodeFrame> {
+    if let Some((sink, stream_id)) = trace {
+        let mut traced = TracedStream::new(recv, sink, stream_id, operation);
+        let result = read(&mut traced).await;
+        traced.record(frame_result(&result), 0, None);
+        result
+    } else {
+        read(recv).await
+    }
 }
 
 pub async fn negotiate(connection: &quinn::Connection, initiator: bool, local: u64) -> Result<u64> {
@@ -293,29 +332,110 @@ pub async fn negotiate_with_progress(
     timeout: Duration,
     progress: impl Fn(&'static str),
 ) -> Result<u64> {
+    negotiate_with_trace(connection, initiator, local, timeout, progress, None).await
+}
+
+pub async fn negotiate_with_trace(
+    connection: &quinn::Connection,
+    initiator: bool,
+    local: u64,
+    timeout: Duration,
+    progress: impl Fn(&'static str),
+    trace: Option<TraceSink<'_>>,
+) -> Result<u64> {
+    let emit = |event| {
+        if let Some(sink) = trace {
+            sink(event);
+        }
+    };
+    let mut stream_id = None;
+    let operation = if initiator { "open_bi" } else { "accept_bi" };
+    if let Some(sink) = trace {
+        sink(NegotiationTrace::snapshot(connection, "start"));
+    }
     let result = tokio::time::timeout(timeout, async {
         if local & REQUIRED != REQUIRED {
             return Err(invalid("本机缺少必需节点安全能力"));
         }
-        let (mut send, mut recv) = if initiator {
+        emit(NegotiationTrace::StreamOpen {
+            operation,
+            outcome: "start",
+            stream_id,
+        });
+        let stream = if initiator {
             connection.open_bi().await
         } else {
             connection.accept_bi().await
+        };
+        let streams = stream.map_err(|_| {
+            emit(NegotiationTrace::StreamOpen {
+                operation,
+                outcome: "error",
+                stream_id,
+            });
+            invalid("节点协商流不可用")
+        })?;
+        let id = streams.0.id().into();
+        // Declare the observer before the stream handles so the trace is
+        // emitted after Quinn drops them, even when this task is cancelled.
+        let mut release = trace.map(|sink| StreamRelease::new(connection, sink, id));
+        let (mut send, mut recv) = streams;
+        stream_id = Some(id);
+        emit(NegotiationTrace::StreamOpen {
+            operation,
+            outcome: "complete",
+            stream_id,
+        });
+        let negotiated = exchange_with_progress(
+            &mut send,
+            &mut recv,
+            local,
+            progress,
+            trace.map(|sink| (sink, id)),
+        )
+        .await?;
+        emit(NegotiationTrace::SendFin {
+            stream_id: id,
+            outcome: "start",
+        });
+        let fin = send.finish();
+        if let Some(release) = &mut release {
+            release.fin_accepted = fin.is_ok();
         }
-        .map_err(|_| invalid("节点协商流不可用"))?;
-        let negotiated = exchange_with_progress(&mut send, &mut recv, local, progress).await?;
-        send.finish().map_err(|_| invalid("节点协商流关闭失败"))?;
+        emit(NegotiationTrace::SendFin {
+            stream_id: id,
+            outcome: if fin.is_ok() {
+                "accepted"
+            } else {
+                "closed_stream"
+            },
+        });
+        fin.map_err(|_| invalid("节点协商流关闭失败"))?;
         Ok(negotiated)
     })
     .await;
     match result {
         Ok(Ok(capabilities)) => Ok(capabilities),
         Ok(Err(error)) => {
-            connection.close(3u32.into(), b"node protocol rejected");
+            NegotiationTrace::close(
+                connection,
+                trace,
+                "protocol_rejected",
+                b"node protocol rejected",
+            );
             Err(error)
         }
         Err(_) => {
-            connection.close(3u32.into(), b"node negotiation timeout");
+            emit(NegotiationTrace::Timeout {
+                stream_id,
+                timeout_ms: timeout.as_millis(),
+            });
+            NegotiationTrace::close(
+                connection,
+                trace,
+                "negotiation_timeout",
+                b"node negotiation timeout",
+            );
             Err(invalid("节点协议协商超时"))
         }
     }
@@ -461,6 +581,58 @@ mod negotiation_tests {
         );
         assert_eq!(left.unwrap(), local);
         assert_eq!(right.unwrap(), local);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ready_trace_distinguishes_an_incomplete_body_from_eof() {
+        use std::sync::Mutex;
+        use tokio::io::AsyncWriteExt;
+
+        for eof in [false, true] {
+            let (mut send, mut recv) = tokio::io::duplex(64);
+            let ready = NodeFrame::new(0, NodeMessage::Ready).encode().unwrap();
+            send.write_all(&(ready.len() as u32).to_le_bytes())
+                .await
+                .unwrap();
+            send.write_all(&ready[..1]).await.unwrap();
+            if eof {
+                send.shutdown().await.unwrap();
+            }
+
+            let events = Mutex::new(Vec::new());
+            let trace = |event| {
+                if let NegotiationTrace::FrameIo {
+                    outcome,
+                    offset,
+                    bytes,
+                    ..
+                } = event
+                {
+                    events.lock().unwrap().push((outcome, offset, bytes));
+                }
+            };
+            let result = tokio::time::timeout(
+                Duration::from_secs(1),
+                read_negotiation(&mut recv, Some((&trace, 4)), "ready_read"),
+            )
+            .await;
+            let events = events.into_inner().unwrap();
+            let prefix_and_body = [("start", 0, 0), ("bytes", 0, 4), ("bytes", 4, 1)];
+            if eof {
+                assert!(matches!(result, Ok(Err(Error::Protocol(_)))));
+                assert_eq!(
+                    events,
+                    [
+                        prefix_and_body.as_slice(),
+                        &[("eof", 5, 0), ("error", 5, 0)]
+                    ]
+                    .concat(),
+                );
+            } else {
+                assert!(result.is_err());
+                assert_eq!(events, prefix_and_body);
+            }
+        }
     }
 
     #[tokio::test]
