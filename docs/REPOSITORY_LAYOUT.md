@@ -5,14 +5,14 @@
 ## 入口与依赖方向
 
 ```text
-src/bin/p2p-desktop.rs → apps/desktop → veytrane-management
+src/bin/p2p-desktop.rs → extensions/p2p-file/desktop → veytrane-management
 src/bin/p2p-node.rs → apps/node-cli → veytrane-management
                        ├─ 离线命令 → Agent 宿主
                        └─ web → apps/web-management → veytrane-management
 src/bin/p2p-agent.rs → apps/agent → Agent 宿主与可选 Web 导航
                    └─ node/composition → node/core → 节点、传输及能力包
 Live / Sub2API → 各自的产品组装 → node-runtime、TCP
-src/main.rs → apps/standalone-cli
+src/main.rs → extensions/standalone-cli
            └─ signal-server → apps/signaling → 信令、短 ID 注册库和可选 Relay
 ```
 
@@ -39,18 +39,16 @@ src/main.rs → apps/standalone-cli
 | `apps/web-management` | `p2p-node web` 管理页和 Agent 默认 `3001` 导航。两个入口经同一 IPC 使用 Agent。内置导航与 Agent 同进程，核心重建时导航继续运行。 |
 | `crates/veytrane-http-auth` | 旧独立管理页与节点管理页共用的回环 Host、Origin、Bearer 和令牌文件逻辑。 |
 | `apps/live`、`apps/sub2api` | 专用产品各自的装配、授权、容量和界面。共用恢复退避及节点事件辅助仍在 `src/node/products/`。 |
-| `apps/desktop/src/agent_shell/` | IPC 桌面、设备与转发首页、通用二级窗口及托盘宿主。 |
-| `crates/veytrane-desktop-ui` | 标准桌面与文件工作台共用的控件、文本输入、主题及文字编辑动作。 |
-| `apps/desktop/src/ui/` | 桌面品牌入口与共享控件引用。 |
-| `apps/desktop/src/platform/` | 托盘、窗口显隐和平台状态。 |
+| `extensions/p2p-file/desktop` | IPC 桌面、设备与转发首页、通用二级窗口、共享控件引用及托盘宿主。 |
+| `extensions/p2p-file/veytrane-desktop-ui` | 标准桌面与文件工作台共用的控件、文本输入、主题及文字编辑动作。 |
 | `src/storage/` | 基础存储和独立 CLI 文件存储的兼容入口。 |
 | `src/discovery/`、`nat/`、`net/`、`transport/`、`relay/` | mDNS、STUN、连接竞速和 Relay 回退策略。旧信令、打洞、QUIC 和 Relay 接入导入指向传输包。服务端模块只在 `signaling-server` 及测试构建启用。 |
 | `apps/signaling` | `p2p_file signal-server` 的启动、TLS 监听、设备登记与短 ID SQLite，以及可选 Relay 服务端。 |
-| `apps/standalone-cli` | `p2p_file` 的命令编排、进程退出、交互输出及配置热加载。根二进制入口和公开参数解析路径继续供现有调用方使用。 |
+| `extensions/standalone-cli` | `p2p_file` 的命令编排、进程退出、交互输出及配置热加载。根二进制入口和公开参数解析路径继续供现有调用方使用。 |
 | `src/protocol/`、`transfer/`、`tunnel/`、`admin/` | 原独立 CLI 仍在使用的协议与执行路径；不能因与 node 同名就删除。 |
 | `crates/veytrane-transport` | 身份、QUIC 握手和端点、连接提交及端点租约、有界原始帧、信令客户端和报文、UDP 探测、Relay 接入及 OS 存储原语。 |
 | `crates/veytrane-node` | P2PN 协商、双向流分发、会话授权、设备容量、连接代际及活动许可。 |
-| `crates/veytrane-files` | 可选的文件应用，集中文件协议、执行、任务与恢复、配置校验、管理 DTO、GPUI、Web 面板和 CLI 命令。GPUI 使用公共控件和 IPC，运行时复用节点会话与授权。 |
+| `extensions/p2p-file/veytrane-files` | 可选的文件应用，集中文件协议、执行、任务与恢复、配置校验、管理 DTO、GPUI、Web 面板和 CLI 命令。GPUI 使用公共控件和 IPC，运行时复用节点会话与授权。 |
 | `crates/veytrane-speed` | 测速控制、数据流、租约及结果。 |
 | `crates/veytrane-tcp` | TCP 规则校验、流配额、监听和 QUIC 字节桥接。 |
 
@@ -58,7 +56,7 @@ src/main.rs → apps/standalone-cli
 
 `core/process_tests.rs` 保留原先位于旧桌面目录的真实进程业务回归，直接依赖核心，随 node 特性测试执行，全部使用 P2PN v2 协商及统一分发器。
 
-会话回归在 `src/node/core/session/tests.rs`，文件收发回归在 `crates/veytrane-files/src/transfer/tests.rs`。`scripts/node-core-e2e.py` 同时运行根节点、节点包及文件包的用例。
+会话回归在 `src/node/core/session/tests.rs`，文件收发回归在 `extensions/p2p-file/veytrane-files/src/transfer/tests.rs`。`scripts/node-core-e2e.py` 同时运行根节点、节点包及文件包的用例。
 
 ## 构建组合
 

@@ -39,7 +39,7 @@ pub mod tunnel;
 pub mod node;
 
 #[cfg(feature = "desktop-client")]
-#[path = "../apps/desktop/src/mod.rs"]
+#[path = "../extensions/p2p-file/desktop/src/mod.rs"]
 pub mod desktop;
 
 pub use error::{Error, Result};

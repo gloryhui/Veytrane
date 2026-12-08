@@ -27,7 +27,7 @@
   ],
   "nodes": [
     {"id":"cli","layer":"entry","x":44,"y":154,"w":352,"h":106,"title":"管理 CLI","sub":"p2p-node · apps/node-cli","lines":["查询状态、提交配置、管理转发","p2p-node web 可独立提供回环页面"]},
-    {"id":"desktop","layer":"entry","x":444,"y":154,"w":352,"h":106,"title":"GPUI 桌面 · 可选","sub":"p2p-desktop · apps/desktop","dashed":true,"lines":["通过本机 IPC 管理同一个 Agent","按需构建标准或文件增强桌面包"]},
+    {"id":"desktop","layer":"entry","x":444,"y":154,"w":352,"h":106,"title":"GPUI 桌面 · 可选","sub":"extensions/p2p-file/desktop","dashed":true,"lines":["p2p-desktop 通过本机 IPC 管理 Agent","按需构建标准或文件增强桌面包"]},
     {"id":"browser","layer":"entry","x":844,"y":154,"w":352,"h":106,"title":"浏览器","sub":"本机服务导航与节点管理","lines":["查看端口映射与节点连接日志"]},
     {"id":"host","layer":"manage","x":44,"y":308,"w":752,"h":124,"title":"Agent 宿主与本机管理契约","sub":"apps/agent · crates/veytrane-management","lines":["Unix socket / Windows 命名管道 · IPC v1","持有节点数据目录，处理配置 revision、请求去重与核心重建","通过 IPC 读取有界的连接阶段日志"]},
     {"id":"web","layer":"manage","x":844,"y":308,"w":352,"h":124,"title":"内置服务导航","sub":"apps/web-management","lines":["配置启用后监听 127.0.0.1:3001","核心重建期间保留 HTTP","连接日志按节点筛选"]},
@@ -35,10 +35,10 @@
     {"id":"products","layer":"other","x":844,"y":512,"w":352,"h":106,"title":"Live / Sub2API","sub":"apps/live · apps/sub2api","lines":["独立运行，注入接入、容量与恢复策略","复用 node-runtime 和 TCP 能力"]},
     {"id":"tcp","layer":"business","x":44,"y":696,"w":352,"h":106,"title":"TCP 服务与转发 · 默认","sub":"crates/veytrane-tcp","lines":["服务 ID、授权目录、规则与监听","将本地 TCP 字节桥接到授权流"]},
     {"id":"speed","layer":"business","x":444,"y":696,"w":352,"h":106,"title":"测速 · 通用 Agent 默认","sub":"crates/veytrane-speed","lines":["测速授权、数据流、活动许可与统计"]},
-    {"id":"files","layer":"business","x":844,"y":696,"w":352,"h":106,"title":"原生文件收发 · 可选","sub":"crates/veytrane-files","dashed":true,"lines":["协议、校验、任务库、续传与落盘","管理 DTO、GPUI、Web 与 CLI"]},
+    {"id":"files","layer":"business","x":844,"y":696,"w":352,"h":106,"title":"原生文件收发 · 可选","sub":"extensions/p2p-file","dashed":true,"lines":["veytrane-files · 校验、续传与落盘","文件管理 DTO、GPUI、Web 与 CLI"]},
     {"id":"session","layer":"foundation","x":44,"y":868,"w":1152,"h":124,"title":"设备会话与节点机制","sub":"src/node/core · crates/veytrane-node","lines":["P2PN v2 协商、设备认证、资源授权与有界双向流分发","管理连接代际，撤销授权时回收相应业务流","信令打洞首轮超时后，每个对端最多快速尝试三组临时 UDP 端口，回收未胜出的临时端点"]},
     {"id":"transport","layer":"foundation","x":44,"y":1046,"w":752,"h":106,"title":"网络建连与传输","sub":"veytrane-transport · src/{net,discovery,nat,relay}","lines":["mDNS 发现、已知 IP 直连、IPv4 / IPv6 路径竞速","跨网时可经信令交换候选，使用 STUN 探测和 UDP 打洞"]},
-    {"id":"standalone","layer":"other","x":844,"y":1046,"w":352,"h":106,"title":"独立命令行","sub":"p2p_file · apps/standalone-cli","lines":["提供独立隧道、测速和信令启动命令","standalone-files 增加旧文件命令"]},
+    {"id":"standalone","layer":"other","x":844,"y":1046,"w":352,"h":106,"title":"独立命令行 · 可选","sub":"extensions/standalone-cli","dashed":true,"lines":["p2p_file · 独立隧道、测速及信令","standalone-files 增加旧文件命令"]},
     {"id":"peer","layer":"other","x":44,"y":1282,"w":352,"h":106,"title":"可信对端","sub":"Ed25519 身份绑定 QUIC / TLS","lines":["认证后按服务或资源授权","业务载荷全程端到端加密"]},
     {"id":"signal","layer":"other","x":444,"y":1282,"w":352,"h":106,"title":"信令服务器","sub":"p2p_file signal-server · apps/signaling","lines":["登记设备、分配与解析短 ID","为跨网打洞协调候选交换"]},
     {"id":"relay","layer":"other","x":844,"y":1282,"w":352,"h":106,"title":"UDP Relay · 可选","sub":"apps/signaling · Relay 服务端","dashed":true,"lines":["直连未及时建立时可回退","中继只转发加密 QUIC 数据报"]}

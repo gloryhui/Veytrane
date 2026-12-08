@@ -27,7 +27,7 @@ use p2p_file::tunnel::supervisor::{RuleSupervisor, SharedSession};
 use p2p_file::tunnel::push_file;
 use p2p_file::tunnel::{ServeConfig, forward_tunnel, serve_loop};
 
-#[path = "../../signaling/src/startup.rs"]
+#[path = "../../../apps/signaling/src/startup.rs"]
 mod signaling;
 
 pub(super) fn main() -> ExitCode {

@@ -10,8 +10,8 @@
 |---|---|
 | 节点与网络 | `veytrane-node` 提供协商、认证、peer 容量、代际和有界流分发。`veytrane-transport` 提供身份、QUIC、原始帧、打洞、信令客户端和 Relay 接入。根会话负责网络切换及连接生命周期，装配层启动各能力的入站处理。 |
 | TCP、测速与文件 | 标准 Agent 提供 TCP 转发与测速。增强版在 `veytrane-files` 装配文件运行、配置、管理契约、GPUI、Web 与 CLI，启动后按配置开启。两个版型复用同一个会话 actor 和授权机制。 |
-| 管理和导航 | `apps/desktop` 提供通用窗口、转发首页和托盘。`veytrane-desktop-ui` 提供共享文本框与样式。`apps/agent` 持有 IPC 宿主并装配 `apps/web-management` 的导航。Web、GPUI 与管理 CLI 使用 IPC v1，内置导航在 Agent 进程内提供回环 HTTP。 |
-| 独立命令 | `apps/standalone-cli` 编排旧协议的文件、隧道、服务和测速。`apps/signaling` 提供独立信令服务端，继续由 `p2p_file signal-server` 启动。两者与管理 Agent 的命令属于不同入口。 |
+| 管理和导航 | `extensions/p2p-file/desktop` 提供通用窗口、转发首页和托盘。`veytrane-desktop-ui` 提供共享文本框与样式。`apps/agent` 持有 IPC 宿主并装配 `apps/web-management` 的导航。Web、GPUI 与管理 CLI 使用 IPC v1，内置导航在 Agent 进程内提供回环 HTTP。 |
+| 独立命令 | `extensions/standalone-cli` 编排旧协议的文件、隧道、服务和测速。`apps/signaling` 提供独立信令服务端，继续由 `p2p_file signal-server` 启动。两者与管理 Agent 的命令属于不同入口。 |
 
 ## 从基础设施到应用
 
@@ -24,15 +24,15 @@
 | 管理应用 | `desktop` 处理窗口、托盘、文件选择和视图状态。管理 CLI 和 `p2p-node web` 调用同一个 Agent。浏览器导航由 Agent 的 `adapters/navigation` 提供。 | 改桌面交互从 `desktop` 入手。改业务规则从 `core` 入手。两个 Web 入口由不同进程提供。 |
 | 专用产品与独立 CLI | `products/sub2api` 与 `products/live` 直接创建核心实例，复用宿主转发、恢复等能力。独立 `p2p_file` 有自己的文件收发、隧道、管理入口与信令服务端。 | 不能假定所有可执行程序都经过 `p2p-agent`。直播产品另有对 Sub2API 授权设备枚举、事件日志和停止函数的横向依赖。 |
 
-现行入口可从 [Agent 启动](../apps/agent/src/application.rs)、[IPC 客户端](../crates/veytrane-management/src/client.rs)、[桌面工作台](../apps/desktop/src/agent_shell/workbench.rs)、[专用网关](../apps/sub2api/src/runtime.rs)、[直播产品](../apps/live/src/runtime.rs) 和 [独立 CLI](../apps/standalone-cli/src/application.rs) 追踪。
+现行入口可从 [Agent 启动](../apps/agent/src/application.rs)、[IPC 客户端](../crates/veytrane-management/src/client.rs)、[桌面工作台](../extensions/p2p-file/desktop/src/agent_shell/workbench.rs)、[专用网关](../apps/sub2api/src/runtime.rs)、[直播产品](../apps/live/src/runtime.rs) 和 [独立 CLI](../extensions/standalone-cli/src/application.rs) 追踪。
 
 ## 应优先处理的边界
 
 | 优先级 | 已核实的行为和影响 | 建议及完成标准 |
 |---|---|---|
 | 高 · 产品策略进入核心 | `network_state::MAX_PEERS` 根据 `sub2api-gateway` 编译特性在 16 和 128 间切换。会话、重连和状态投影均使用它。若用该特性同时构建通用 Agent，核心上限会变为 128，但 `Status` 仍固定报告 16。这个差异由源码可推出，实际部署二进制的构建特性需单独核实。 | 由各入口在创建节点时选择容量，核心统一执行，状态接口读取同一有效值。验证同一次构建中的通用 Agent 为 16、专用网关为 128，并核对实际接纳、恢复和对外报告。见 [核心上限](../src/node/core/network_state.rs)、[会话恢复](../src/node/core/session/recovery.rs)、[现行状态接口](../apps/agent/src/host/agent.rs)。 |
-| 中 · 客户端选中项进入文件服务 | `TransferService` 保存 `detail_selection`，`ui_snapshot()` 在查询任务时读取该状态。`NodeControl::task_snapshot()` 与 Agent 的 `Tasks` 使用该快照。当前桌面点击任务时另行设置 `ui.selected`，然后按 ID 从响应中查找详情。仓内直接设置核心选中项的调用可追到测试，未发现桌面经 IPC 写入它。 | 让客户端持有选中项。列表查询返回任务事实，确实需要单独详情时按请求传入 `TaskId`。保留任务授权、路径查验、计量和磁盘访问。完成标准是两个客户端能独立选中不同任务，列表查询无需读取全局界面状态。见现行[文件服务](../crates/veytrane-files/src/transfer.rs)、[控制接口](../src/node/core/control.rs)、[工作台](../apps/desktop/src/agent_shell/workbench.rs)。 |
-| 中 · 视图投影和文案进入核心 | `Snapshot::filtered_list` 接收展开集合并决定是否显示子任务，`GroupRow::label` 拼装中文列表标题。`diagnostics` 还保存“在主界面重试”等提示。代码存在于核心，但核心列表投影在当前仓内可见的直接调用主要是模块内部和测试。当前工作台自己处理筛选。 | 核心保留任务分组关系、状态、诊断阶段及允许操作。显示顺序、展开与筛选、翻译及重试提示归各呈现端。先核实已有 API 和调用者，再移动仍需使用的投影。见现行[任务快照](../src/node/core/snapshot.rs)、[诊断模型](../src/node/core/diagnostics.rs)、[工作台列表](../apps/desktop/src/agent_shell/workbench.rs)。 |
+| 中 · 客户端选中项进入文件服务 | `TransferService` 保存 `detail_selection`，`ui_snapshot()` 在查询任务时读取该状态。`NodeControl::task_snapshot()` 与 Agent 的 `Tasks` 使用该快照。当前桌面点击任务时另行设置 `ui.selected`，然后按 ID 从响应中查找详情。仓内直接设置核心选中项的调用可追到测试，未发现桌面经 IPC 写入它。 | 让客户端持有选中项。列表查询返回任务事实，确实需要单独详情时按请求传入 `TaskId`。保留任务授权、路径查验、计量和磁盘访问。完成标准是两个客户端能独立选中不同任务，列表查询无需读取全局界面状态。见现行[文件服务](../extensions/p2p-file/veytrane-files/src/transfer.rs)、[控制接口](../src/node/core/control.rs)、[工作台](../extensions/p2p-file/desktop/src/agent_shell/workbench.rs)。 |
+| 中 · 视图投影和文案进入核心 | `Snapshot::filtered_list` 接收展开集合并决定是否显示子任务，`GroupRow::label` 拼装中文列表标题。`diagnostics` 还保存“在主界面重试”等提示。代码存在于核心，但核心列表投影在当前仓内可见的直接调用主要是模块内部和测试。当前工作台自己处理筛选。 | 核心保留任务分组关系、状态、诊断阶段及允许操作。显示顺序、展开与筛选、翻译及重试提示归各呈现端。先核实已有 API 和调用者，再移动仍需使用的投影。见现行[任务快照](../src/node/core/snapshot.rs)、[诊断模型](../src/node/core/diagnostics.rs)、[工作台列表](../extensions/p2p-file/desktop/src/agent_shell/workbench.rs)。 |
 | 中 · 宿主引用具体导航适配器 | `host::agent::run_integrated` 直接调用 `adapters::navigation::serve`。导航本机命令通过 `AgentClient` 回到 IPC。部署上的同进程和代码上的反向依赖是两个独立问题。 | 把组装放到 Agent 可执行入口或专用启动模块，由它组合宿主与导航。继续使用同一进程，覆盖导航关闭、核心重建期间 HTTP 可用以及退出时释放监听三种场景。见现行[启动组装](../apps/agent/src/application.rs)、[宿主](../apps/agent/src/host/agent.rs)、[导航桥接](../apps/web-management/src/navigation/platform.rs)。 |
 | 较低 · 存储与传输存在类型回环 | `transfer::receiver` 调用 `storage::PartialDownload`，后者持有并在公开方法中返回 `transfer::resume::ChunkBitmap`。两处属于同一 Cargo 包，模块级回环不触发 Cargo 的包循环检查。 | 如果要独立复用或拆包，将位图归入双方都能依赖的分片数据模块。先盘点公开路径的调用者，验证位图字节格式、旧断点恢复与原子发布。见 [接收端](../src/transfer/receiver.rs)、[下载存储](../src/storage/mod.rs)、[位图定义](../src/transfer/resume.rs)。 |
 

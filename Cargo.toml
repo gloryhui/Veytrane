@@ -13,8 +13,8 @@ license = "MIT"
 [workspace]
 members = [
     "apps/web-management",
-    "crates/veytrane-desktop-ui",
-    "crates/veytrane-files",
+    "extensions/p2p-file/veytrane-desktop-ui",
+    "extensions/p2p-file/veytrane-files",
     "crates/veytrane-http-auth",
     "crates/veytrane-management",
     "crates/veytrane-node",
@@ -73,8 +73,8 @@ desktop-client = [
 ]
 
 [dependencies]
-veytrane-desktop-ui = { path = "crates/veytrane-desktop-ui", optional = true }
-veytrane-files = { path = "crates/veytrane-files", optional = true }
+veytrane-desktop-ui = { path = "extensions/p2p-file/veytrane-desktop-ui", optional = true }
+veytrane-files = { path = "extensions/p2p-file/veytrane-files", optional = true }
 veytrane-http-auth = { path = "crates/veytrane-http-auth", optional = true }
 veytrane-management = { path = "crates/veytrane-management", optional = true }
 veytrane-node = { path = "crates/veytrane-node", optional = true }
@@ -114,7 +114,7 @@ embed-resource = "=3.0.11"
 [dev-dependencies]
 rusqlite = { version = "=0.37.0", features = ["bundled"] }
 tower = { version = "=0.5.3", features = ["util"] }
-veytrane-files = { path = "crates/veytrane-files", features = ["test-support"] }
+veytrane-files = { path = "extensions/p2p-file/veytrane-files", features = ["test-support"] }
 veytrane-node = { path = "crates/veytrane-node", features = ["test-support"] }
 veytrane-speed = { path = "crates/veytrane-speed", default-features = false, features = ["test-support"] }
 veytrane-transport = { path = "crates/veytrane-transport", features = ["test-support", "signal-tls-server"] }

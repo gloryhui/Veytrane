@@ -41,16 +41,16 @@ tokio = { version = "1.53.1", features = ["io-util", "sync", "time"], optional =
 tracing = "0.1.44"
 unicode-normalization = { version = "=0.1.25", optional = true }
 veytrane-desktop-ui = { path = "../veytrane-desktop-ui", optional = true }
-veytrane-management = { path = "../veytrane-management", optional = true }
-veytrane-node = { path = "../veytrane-node", optional = true }
-veytrane-transport = { path = "../veytrane-transport" }
+veytrane-management = { path = "../../../crates/veytrane-management", optional = true }
+veytrane-node = { path = "../../../crates/veytrane-node", optional = true }
+veytrane-transport = { path = "../../../crates/veytrane-transport" }
 
 [dev-dependencies]
 serde_json = "=1.0.151"
 tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread", "test-util"] }
-veytrane-node = { path = "../veytrane-node", features = ["test-support"] }
-veytrane-speed = { path = "../veytrane-speed", features = ["test-support"] }
-veytrane-transport = { path = "../veytrane-transport", features = ["quic"] }
+veytrane-node = { path = "../../../crates/veytrane-node", features = ["test-support"] }
+veytrane-speed = { path = "../../../crates/veytrane-speed", features = ["test-support"] }
+veytrane-transport = { path = "../../../crates/veytrane-transport", features = ["quic"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 rustix = { version = "=1.1.5", features = ["fs"], optional = true }

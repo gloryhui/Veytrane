@@ -72,7 +72,7 @@ PROFILE_EXCLUSIONS = {
 
 def violations(root):
     errors = []
-    paths = (path for directory in ("src", "apps", "crates")
+    paths = (path for directory in ("src", "apps", "crates", "extensions")
              for path in (root / directory).rglob("*.rs"))
     for path in sorted(paths):
         relative = path.relative_to(root)
@@ -108,22 +108,27 @@ def violations(root):
             reject(r"\bcrate::node::\s*\{", "use explicit layer imports")
         if parts[0] == "src" and parts[1] in FOUNDATION:
             reject(r"\b(?:node|desktop)\s*::", "foundation must not depend on node/desktop")
-        if parts[:2] == ("apps", "web-management") or parts[0] == "crates":
+        extension_package = (
+            parts[:2] == ("extensions", "p2p-file")
+            and len(parts) > 2
+            and parts[2] in {"veytrane-desktop-ui", "veytrane-files"}
+        )
+        if parts[:2] == ("apps", "web-management") or parts[0] == "crates" or extension_package:
             reject(r"\bp2p_file\s*::", "workspace packages must not borrow the root runtime")
-        if parts[:4] == ("crates", "veytrane-files", "src", "desktop"):
+        if parts[:5] == ("extensions", "p2p-file", "veytrane-files", "src", "desktop"):
             reject(r"\bAgentShell\b|\bDesktopShell\b", "file views must not depend on the desktop shell")
         if parts[0] == "apps" and parts[1] in {"live", "sub2api"}:
             reject(r"\bcrate::node::(?:adapters|api|host|local)\s*::",
                    "products must assemble their own node outside the Agent host")
             reject(r"\bsuper::(?:live|sub2api)\s*::",
                    "products must share helpers through the common runtime module")
-        if parts[:2] == ("apps", "standalone-cli"):
+        if parts[:2] == ("extensions", "standalone-cli"):
             reject(r"\bp2p_file::(?:node|desktop)\b|\bp2p_file::\s*\{",
                    "standalone CLI must use the standalone protocols and transport")
         if parts[:2] == ("apps", "node-cli"):
             reject(r"\bcrate::node::(?!host::configuration\b)(?:\w+|\s*\{)|\bcrate::desktop\b",
                    "management CLI must use IPC and the local configuration operations")
-        desktop = parts[3:] if parts[:3] == ("apps", "desktop", "src") else None
+        desktop = parts[4:] if parts[:4] == ("extensions", "p2p-file", "desktop", "src") else None
         if desktop:
             desktop_module = desktop[0].removesuffix(".rs")
             reject(r"\b(?:crate|p2p_file)::(?:node\b|\s*\{[^}]*\bnode\b)",

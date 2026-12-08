@@ -141,10 +141,10 @@ Direct 连接成功时，业务数据在设备间传输，信令服务器负责�
 | 网络与传输 | [`veytrane-transport`](crates/veytrane-transport)、`src/{net,discovery,nat,relay}` | Ed25519 身份、QUIC / TLS、帧、发现、建连和可选中继。 |
 | 节点核心 | [`veytrane-node`](crates/veytrane-node)、[`src/node/core`](src/node/core) | P2PN v2、认证与授权、连接代际、重连、强撤销和有界流分发。 |
 | 默认业务 | [`veytrane-tcp`](crates/veytrane-tcp)、[`veytrane-speed`](crates/veytrane-speed) | TCP 服务发布、授权目录、本地监听与字节桥接，以及单独授权的测速。 |
-| 可选文件业务 | [`veytrane-files`](crates/veytrane-files) | 文件协议、完整性校验、配置、任务库、续传、管理 DTO、GPUI、Web 和 CLI。启用后复用节点会话、授权和传输。 |
+| 可选文件业务 | [`veytrane-files`](extensions/p2p-file/veytrane-files) | 文件协议、完整性校验、配置、任务库、续传、管理 DTO、GPUI、Web 和 CLI。启用后复用节点会话、授权和传输。 |
 | 宿主与装配 | [`apps/agent`](apps/agent)、[`src/node/composition`](src/node/composition) | 持有 Agent 所有权和数据目录，处理配置 revision、请求去重、启停与核心重建，按版型装配业务。 |
-| 管理契约与入口 | [`veytrane-management`](crates/veytrane-management)、[`apps/desktop`](apps/desktop)、[`apps/node-cli`](apps/node-cli)、[`apps/web-management`](apps/web-management) | IPC v1 的请求、响应与客户端，以及 GPUI、管理 CLI 和回环 Web。内置导航按配置在 Agent 进程中提供 `3001`，`p2p-node web` 可在独立进程中运行。 |
-| 专用产品与独立 CLI | [`apps/live`](apps/live)、[`apps/sub2api`](apps/sub2api)、[`apps/standalone-cli`](apps/standalone-cli)、[`apps/signaling`](apps/signaling) | Live 与 Sub2API 复用节点装配与 TCP。`p2p_file` 提供独立隧道、测速和信令入口，旧式文件命令随 `standalone-files` 构建。 |
+| 管理契约与入口 | [`veytrane-management`](crates/veytrane-management)、[可选 GPUI 桌面](extensions/p2p-file/desktop)、[`apps/node-cli`](apps/node-cli)、[`apps/web-management`](apps/web-management) | IPC v1 的请求、响应与客户端，以及 GPUI、管理 CLI 和回环 Web。内置导航按配置在 Agent 进程中提供 `3001`，`p2p-node web` 可在独立进程中运行。 |
+| 专用产品与独立 CLI | [`apps/live`](apps/live)、[`apps/sub2api`](apps/sub2api)、[`extensions/standalone-cli`](extensions/standalone-cli)、[`apps/signaling`](apps/signaling) | Live 与 Sub2API 复用节点装配与 TCP。`p2p_file` 提供独立隧道、测速和信令入口，旧式文件命令随 `standalone-files` 构建。 |
 
 添加业务时，由入口选择能力并向节点装配层注入策略，业务包复用节点提供的会话、授权和流分发。文件增强版采用这条路径，移除文件包后的标准 Agent、CLI 和桌面已有独立演练记录。[分层说明](docs/REPOSITORY_LAYOUT.md) · [Agent API](docs/specs/NODE_AGENT_API.md) · [P2PN v2](docs/specs/NODE_WIRE.md) · [施工与验收](architecture/tcp-default-files-optional-plan.md)
 
@@ -161,6 +161,8 @@ Direct 连接成功时，业务数据在设备间传输，信令服务器负责�
 产品与仓库名为 **Veytrane**。当前 Cargo 包名、可执行命令和数据路径仍沿用现有内部标识；源码目录更名不会迁移身份或配置。
 
 ## 可选安装
+
+[扩展目录](extensions)集中存放 P2P 文件、GPUI 桌面和独立 CLI 源码。通过下列 Cargo features 选择所需能力。
 
 ### 文件增强版
 
