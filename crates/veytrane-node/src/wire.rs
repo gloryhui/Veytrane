@@ -12,7 +12,9 @@ use crate::capability;
 
 mod negotiation_trace;
 pub use negotiation_trace::NegotiationTrace;
-use negotiation_trace::{StreamRelease, TraceSink, TracedStream, frame_result};
+use negotiation_trace::{
+    StreamRelease, TraceSink, TracedStream, frame_result, observe_while_pending,
+};
 
 pub const MAGIC: &[u8; 5] = b"P2PN\x01";
 pub const VERSION: u16 = 2;
@@ -353,7 +355,7 @@ pub async fn negotiate_with_trace(
     if let Some(sink) = trace {
         sink(NegotiationTrace::snapshot(connection, "start"));
     }
-    let result = tokio::time::timeout(timeout, async {
+    let negotiation = tokio::time::timeout(timeout, async {
         if local & REQUIRED != REQUIRED {
             return Err(invalid("本机缺少必需节点安全能力"));
         }
@@ -412,8 +414,8 @@ pub async fn negotiate_with_trace(
         });
         fin.map_err(|_| invalid("节点协商流关闭失败"))?;
         Ok(negotiated)
-    })
-    .await;
+    });
+    let result = observe_while_pending(negotiation, connection, trace).await;
     match result {
         Ok(Ok(capabilities)) => Ok(capabilities),
         Ok(Err(error)) => {

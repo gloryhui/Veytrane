@@ -1,7 +1,9 @@
 use std::{
+    future::Future,
     io,
     pin::Pin,
     task::{Context, Poll},
+    time::Duration,
 };
 
 use serde::Serialize;
@@ -54,7 +56,10 @@ pub enum NegotiationTrace {
         congestion_window: u64,
         sent_packets: u64,
         lost_packets: u64,
+        sent_mtu_probes: u64,
         lost_mtu_probes: u64,
+        mtu_black_holes: u64,
+        sent_datagrams: u64,
         received_datagrams: u64,
         tx: FrameCounts,
         rx: FrameCounts,
@@ -113,7 +118,10 @@ impl NegotiationTrace {
             congestion_window: stats.path.cwnd,
             sent_packets: stats.path.sent_packets,
             lost_packets: stats.path.lost_packets,
+            sent_mtu_probes: stats.path.sent_plpmtud_probes,
             lost_mtu_probes: stats.path.lost_plpmtud_probes,
+            mtu_black_holes: stats.path.black_holes_detected,
+            sent_datagrams: stats.udp_tx.datagrams,
             received_datagrams: stats.udp_rx.datagrams,
             tx: stats.frame_tx.into(),
             rx: stats.frame_rx.into(),
@@ -139,6 +147,28 @@ impl NegotiationTrace {
             sink(Self::snapshot(connection, "after_close"));
         }
     }
+}
+
+pub(super) async fn observe_while_pending<F: Future>(
+    negotiation: F,
+    connection: &quinn::Connection,
+    sink: Option<TraceSink<'_>>,
+) -> F::Output {
+    let Some(sink) = sink else {
+        return negotiation.await;
+    };
+    tokio::pin!(negotiation);
+    let started = tokio::time::Instant::now();
+    for elapsed_ms in [250, 1_000, 5_000] {
+        tokio::select! {
+            biased;
+            result = &mut negotiation => return result,
+            _ = tokio::time::sleep_until(started + Duration::from_millis(elapsed_ms)) => {
+                sink(NegotiationTrace::snapshot(connection, "pending"));
+            }
+        }
+    }
+    negotiation.await
 }
 
 pub(super) fn frame_result<T>(result: &Result<T>) -> &'static str {

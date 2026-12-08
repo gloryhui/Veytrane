@@ -51,6 +51,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         return Ok(());
     }
-    live::run_gateway(&root, args.loopback_test).await?;
+    let result = live::run_gateway(&root, args.loopback_test).await;
+    p2p_file::transport::diagnostic::live_exit(result.is_ok());
+    result?;
     Ok(())
 }

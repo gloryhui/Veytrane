@@ -41,12 +41,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(path) => path,
         None => std::env::current_exe()?.with_file_name("live-viewer.json"),
     };
-    live::run_viewer(
+    let result = live::run_viewer(
         &profile,
         args.data_dir.map(std::path::absolute).transpose()?,
         !args.no_browser,
         args.loopback_test,
     )
-    .await?;
+    .await;
+    p2p_file::transport::diagnostic::live_exit(result.is_ok());
+    result?;
     Ok(())
 }

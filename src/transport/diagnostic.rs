@@ -1,4 +1,4 @@
-//! Opt-in, bounded UDP/PUNCH diagnostics for the Windows Agent.
+//! Opt-in, bounded diagnostics for signaling, punching, and QUIC.
 //!
 //! This sink is deliberately not connected to the general tracing subscriber.
 //! Callers may only emit the explicitly modelled fields below.
@@ -224,12 +224,114 @@ pub fn startup(max_seconds: u64) {
         return;
     }
     write_record(format!(
-        r#"{{"ts_unix_ms":{},"event":"diagnostic_start","max_seconds":{},"max_bytes":{},"max_records":{}}}"#,
+        r#"{{"ts_unix_ms":{},"event":"diagnostic_start","schema":2,"os":"{}","arch":"{}","max_seconds":{},"max_bytes":{},"max_records":{}}}"#,
         timestamp_ms(),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
         max_seconds.min(MAX_SECONDS),
         MAX_BYTES,
         MAX_RECORDS
     ));
+}
+
+#[cfg(feature = "live")]
+pub(crate) fn live_session_start(
+    relay_configured: bool,
+    signal_tls: bool,
+    loopback_test: bool,
+    negotiation_timeout: Duration,
+) {
+    if !enabled() {
+        return;
+    }
+    write_record(format!(
+        r#"{{"ts_unix_ms":{},"event":"live_session_start","relay_configured":{},"signal_tls":{},"loopback_test":{},"negotiation_timeout_ms":{}}}"#,
+        timestamp_ms(),
+        relay_configured,
+        signal_tls,
+        loopback_test,
+        negotiation_timeout.as_millis()
+    ));
+}
+
+#[cfg(feature = "live")]
+pub fn live_exit(ok: bool) {
+    if !enabled() {
+        return;
+    }
+    write_record(format!(
+        r#"{{"ts_unix_ms":{},"event":"live_exit","ok":{}}}"#,
+        timestamp_ms(),
+        ok
+    ));
+}
+
+pub(crate) fn signal_state(state: &'static str, retry: Option<(u32, Duration)>) {
+    if !enabled() {
+        return;
+    }
+    write_record(
+        serde_json::json!({
+            "ts_unix_ms": timestamp_ms(),
+            "event": "signal_state",
+            "state": state,
+            "attempt": retry.map(|(attempt, _)| attempt),
+            "retry_delay_ms": retry.map(|(_, delay)| delay.as_millis()),
+        })
+        .to_string(),
+    );
+}
+
+pub(crate) fn quic_udp_socket(
+    local: Option<SocketAddr>,
+    max_tx_segments: usize,
+    max_rx_segments: usize,
+    may_fragment: bool,
+) {
+    if !enabled() {
+        return;
+    }
+    write_record(format!(
+        r#"{{"ts_unix_ms":{},"event":"quic_udp_socket","local":{},"max_tx_segments":{},"max_rx_segments":{},"may_fragment":{}}}"#,
+        timestamp_ms(),
+        optional_addr(local),
+        max_tx_segments,
+        max_rx_segments,
+        may_fragment
+    ));
+}
+
+pub(crate) fn quic_udp_error(
+    operation: &'static str,
+    local: Option<SocketAddr>,
+    transmit: Option<&quinn::udp::Transmit<'_>>,
+    error: &io::Error,
+) {
+    if error.kind() != io::ErrorKind::WouldBlock && enabled() {
+        write_record(quic_udp_error_record(operation, local, transmit, error).to_string());
+    }
+}
+
+fn quic_udp_error_record(
+    operation: &'static str,
+    local: Option<SocketAddr>,
+    transmit: Option<&quinn::udp::Transmit<'_>>,
+    error: &io::Error,
+) -> serde_json::Value {
+    let remote = transmit.map(|packet| packet.destination);
+    serde_json::json!({
+        "ts_unix_ms": timestamp_ms(),
+        "event": "quic_udp_error",
+        "operation": operation,
+        "local": local,
+        "remote": remote,
+        "remote_family": remote.map(|addr| if addr.is_ipv6() { "ipv6" } else { "ipv4" }),
+        "source_ip": transmit.and_then(|packet| packet.src_ip),
+        "udp_payload_bytes": transmit.map(|packet| packet.contents.len()),
+        "segment_size": transmit.and_then(|packet| packet.segment_size),
+        "error_kind": format!("{:?}", error.kind()),
+        "os_error": error.raw_os_error(),
+    })
 }
 
 pub fn punch_send_ok(local: Option<SocketAddr>, token: &PunchToken, target: SocketAddr) {
@@ -598,6 +700,32 @@ mod tests {
         assert!(!bytes.write(line));
         assert_eq!(bytes.file.metadata().unwrap().len(), written);
         assert_eq!(bytes.bytes, MAX_BYTES);
+    }
+
+    #[test]
+    fn udp_error_records_sizes_and_os_code_without_packet_contents() {
+        let transmit = quinn::udp::Transmit {
+            destination: "[::1]:41001".parse().unwrap(),
+            src_ip: Some("::1".parse().unwrap()),
+            ecn: None,
+            contents: b"opaque test packet",
+            segment_size: Some(9),
+        };
+        let record = quic_udp_error_record(
+            "send",
+            Some("[::]:41000".parse().unwrap()),
+            Some(&transmit),
+            &io::Error::from_raw_os_error(10040),
+        );
+        assert_eq!(record["event"], "quic_udp_error");
+        assert_eq!(record["local"], "[::]:41000");
+        assert_eq!(record["remote"], "[::1]:41001");
+        assert_eq!(record["remote_family"], "ipv6");
+        assert_eq!(record["source_ip"], "::1");
+        assert_eq!(record["udp_payload_bytes"], 18);
+        assert_eq!(record["segment_size"], 9);
+        assert_eq!(record["os_error"], 10040);
+        assert!(!record.to_string().contains("opaque test packet"));
     }
 
     #[test]

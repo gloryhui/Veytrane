@@ -87,6 +87,12 @@ fn session(settings: &NodeSettings, loopback_test: bool) -> io::Result<control::
         config.network.stun_servers.clear();
         config.network.include_loopback = true;
     }
+    crate::transport::diagnostic::live_session_start(
+        settings.relay_server.is_some(),
+        settings.signal_tls.is_some(),
+        loopback_test,
+        config.negotiation_timeout,
+    );
     Ok(config)
 }
 

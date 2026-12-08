@@ -5979,6 +5979,15 @@ async fn schedule_reconnect(
 }
 
 async fn emit_lifecycle(events: &SessionEvents, lifecycle: NetworkLifecycle) {
+    match &lifecycle {
+        NetworkLifecycle::Unconfigured => udp_diag::signal_state("unconfigured", None),
+        NetworkLifecycle::ConnectingSignal => udp_diag::signal_state("connecting", None),
+        NetworkLifecycle::SignalOnline => udp_diag::signal_state("registered", None),
+        NetworkLifecycle::ReconnectingSignal { attempt, delay } => {
+            udp_diag::signal_state("reconnecting", Some((*attempt, *delay)));
+        }
+        _ => {}
+    }
     let _ = events.send(SessionEvent::Lifecycle(lifecycle)).await;
 }
 
