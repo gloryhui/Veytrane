@@ -18,12 +18,27 @@ struct Args {
     /// Isolated same-machine test only: no STUN, include loopback candidates.
     #[arg(long)]
     loopback_test: bool,
+    /// Create a private, bounded UDP/PUNCH JSONL diagnostic file.
+    #[arg(long, value_name = "PATH")]
+    diagnostic_log: Option<PathBuf>,
+    /// Stop diagnostic writes after this many seconds (default: 90, maximum: 3600).
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        requires = "diagnostic_log"
+    )]
+    diagnostic_seconds: Option<u64>,
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     let root = std::path::absolute(args.data_dir)?;
+    if let Some(path) = args.diagnostic_log.as_deref() {
+        let seconds = args.diagnostic_seconds.unwrap_or(90);
+        p2p_file::transport::diagnostic::configure(path, seconds)?;
+        p2p_file::transport::diagnostic::startup(seconds);
+    }
     if args.init {
         live::initialize_gateway(
             &root,

@@ -6356,6 +6356,20 @@ async fn finish_peer_transport(
     route: Option<NetworkRoute>,
 ) -> std::result::Result<(), String> {
     let connection = guard.connection();
+    let initiator = should_initiate_quic(local_node, peer);
+    let log_stage = |operation, outcome| {
+        if let Some(route) = route {
+            udp_diag::session_quic(
+                peer,
+                generation,
+                route,
+                operation,
+                outcome,
+                None,
+                Some(connection.remote_address()),
+            );
+        }
+    };
 
     let _ = inputs
         .send(SessionInput::PeerProgress {
@@ -6364,13 +6378,23 @@ async fn finish_peer_transport(
             state: PeerLifecycle::Negotiating,
         })
         .await;
-    let capabilities = crate::node::core::wire::negotiate(
-        connection,
-        should_initiate_quic(local_node, peer),
-        options.capabilities,
-    )
-    .await
-    .map_err(|error| error.to_string())?;
+    let negotiation = if initiator {
+        "node_negotiate_initiator"
+    } else {
+        "node_negotiate_responder"
+    };
+    log_stage(negotiation, "start");
+    let capabilities =
+        crate::node::core::wire::negotiate(connection, initiator, options.capabilities).await;
+    log_stage(
+        negotiation,
+        if capabilities.is_ok() {
+            "ready"
+        } else {
+            "failed"
+        },
+    );
+    let capabilities = capabilities.map_err(|error| error.to_string())?;
 
     let _ = inputs
         .send(SessionInput::PeerProgress {
@@ -6379,11 +6403,12 @@ async fn finish_peer_transport(
             state: PeerLifecycle::RemoteAuthPending,
         })
         .await;
+    log_stage("remote_authorization", "start");
     let authorization = match verifier {
         Some(verifier) => {
             auth.authorize_session(
                 connection,
-                should_initiate_quic(local_node, peer),
+                initiator,
                 local_node,
                 peer,
                 verifier,
@@ -6394,6 +6419,14 @@ async fn finish_peer_transport(
         }
         None => Err(Error::Protocol("本机远程访问密码尚未初始化".into())),
     };
+    log_stage(
+        "remote_authorization",
+        if authorization.is_ok() {
+            "ready"
+        } else {
+            "failed"
+        },
+    );
     let authorization = match authorization {
         Ok(authorization) => authorization,
         Err(error) => {
