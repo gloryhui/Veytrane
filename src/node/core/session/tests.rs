@@ -609,6 +609,164 @@ async fn relay_authenticated_late_generation_is_closed_by_the_actual_publication
     let _ = server.await;
 }
 
+#[tokio::test]
+async fn late_old_generation_peer_closed_does_not_clear_newer_connected_session() {
+    use crate::net::NetworkFamilies;
+    use crate::node::core::config::TunnelRule;
+
+    let (signal, server) = start_local_server().await;
+    let a = Identity::generate();
+    let b = Identity::generate();
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let reserve = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listen = reserve.local_addr().unwrap();
+    drop(reserve);
+
+    let mut rule = TunnelRule::new(
+        "late close",
+        b.node_id().to_hex(),
+        listen.port(),
+        target.local_addr().unwrap(),
+    );
+    rule.auto_start = true;
+
+    let gate = TestPeerClosedGate::default();
+    let mut ca = local_config(signal);
+    ca.network.families = NetworkFamilies::Ipv4Only;
+    ca.tunnel_rules = vec![rule.clone()];
+    ca.test_peer_closed_gate = gate.clone();
+
+    let mut cb = local_config(signal);
+    cb.network.families = NetworkFamilies::Ipv4Only;
+    cb.allowed_forward_targets = vec![service_grant(
+        "echo",
+        target.local_addr().unwrap(),
+        vec![a.node_id().to_hex()],
+    )];
+    let cb_restart = cb.clone();
+
+    let (hb, mut eb) = spawn(b.clone(), cb).unwrap();
+    wait_signal_online(&mut eb).await;
+    let (ha, mut ea) = spawn(a.clone(), ca).unwrap();
+    wait_signal_online(&mut ea).await;
+    wait_specific_tunnel_state(&mut ea, &rule.id, TunnelRuntimeState::Running).await;
+
+    let (old_generation, old_connection) = inspect(&ha).await[&b.node_id()].clone();
+    let mut tcp = tokio::net::TcpStream::connect(listen).await.unwrap();
+    tcp.write_all(b"gen1").await.unwrap();
+    let (mut destination, _) = time::timeout(Duration::from_secs(3), target.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut buf = [0u8; 4];
+    destination.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"gen1");
+    drop((tcp, destination));
+
+    let (reached_rx, release_tx, processed_rx) = gate.arm(b.node_id(), old_generation);
+    hb.shutdown();
+    drop(hb);
+    time::timeout(Duration::from_secs(5), reached_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(old_connection.close_reason().is_some());
+
+    while ea.try_recv().is_ok() {}
+    let (hb, mut eb) = spawn(b.clone(), cb_restart).unwrap();
+    wait_signal_online(&mut eb).await;
+    hb.connect_peer(a.node_id()).unwrap();
+    wait_specific_tunnel_state(&mut ea, &rule.id, TunnelRuntimeState::Running).await;
+
+    let (new_generation, new_connection) = time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some((generation, connection)) = inspect(&ha).await.get(&b.node_id()).cloned()
+                && generation > old_generation
+                && connection.close_reason().is_none()
+            {
+                break (generation, connection);
+            }
+            time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_ne!(new_connection.stable_id(), old_connection.stable_id());
+
+    let snapshot_before = ha.snapshot().unwrap();
+    let peer_before = &snapshot_before.peers[&b.node_id().to_hex()];
+    assert_eq!(peer_before.generation, new_generation);
+    assert_eq!(peer_before.phase, "connected");
+    assert!(peer_before.outbound_password);
+    assert!(peer_before.negotiated_capabilities.is_some());
+
+    while ea.try_recv().is_ok() {}
+    release_tx.send(()).unwrap();
+    time::timeout(Duration::from_secs(5), processed_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let (current_generation, current_connection) = inspect(&ha).await[&b.node_id()].clone();
+    assert_eq!(current_generation, new_generation);
+    assert_eq!(current_connection.stable_id(), new_connection.stable_id());
+    assert!(current_connection.close_reason().is_none());
+
+    let snapshot_after = ha.snapshot().unwrap();
+    let peer_after = &snapshot_after.peers[&b.node_id().to_hex()];
+    assert_eq!(peer_after.generation, new_generation);
+    assert_eq!(peer_after.phase, "connected");
+    assert_eq!(peer_after.outbound_password, peer_before.outbound_password);
+    assert_eq!(peer_after.inbound_password, peer_before.inbound_password);
+    assert_eq!(
+        peer_after.negotiated_capabilities,
+        peer_before.negotiated_capabilities
+    );
+
+    let updates = ha.connection_updates(b.node_id()).await.unwrap();
+    assert_eq!(
+        updates.borrow().as_ref().map(quinn::Connection::stable_id),
+        Some(new_connection.stable_id())
+    );
+
+    while let Ok(event) = ea.try_recv() {
+        match event {
+            SessionEvent::PeerState {
+                peer,
+                state: PeerLifecycle::Disconnected,
+                ..
+            } if peer == b.node_id() => {
+                panic!("late PeerClosed(old_generation) emitted PeerLifecycle::Disconnected");
+            }
+            SessionEvent::Lifecycle(NetworkLifecycle::Disconnected {
+                peer: Some(peer), ..
+            }) if peer == b.node_id() => {
+                panic!("late PeerClosed(old_generation) emitted NetworkLifecycle::Disconnected");
+            }
+            SessionEvent::TunnelError { rule_id, detail } if rule_id == rule.id => {
+                panic!("late PeerClosed(old_generation) emitted TunnelError: {detail}");
+            }
+            _ => {}
+        }
+    }
+
+    let mut tcp = tokio::net::TcpStream::connect(listen).await.unwrap();
+    tcp.write_all(b"after-late-close").await.unwrap();
+    let (mut destination, _) = time::timeout(Duration::from_secs(3), target.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut after = [0u8; 16];
+    destination.read_exact(&mut after).await.unwrap();
+    assert_eq!(&after, b"after-late-close");
+
+    ha.shutdown();
+    hb.shutdown();
+    drop((ha, hb, tcp, destination));
+    server.abort();
+    let _ = server.await;
+}
+
 async fn deferred_offer_token(handle: &NodeSessionHandle, peer: NodeId) -> Option<PunchToken> {
     let (tx, rx) = oneshot::channel();
     handle

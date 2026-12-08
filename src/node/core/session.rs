@@ -242,6 +242,8 @@ pub struct NodeSessionConfig {
     pub test_outgoing_password: Option<SecretPassword>,
     #[cfg(test)]
     test_prepared_networks: TestPreparedNetworks,
+    #[cfg(test)]
+    test_peer_closed_gate: TestPeerClosedGate,
     pub network: DesktopNetworkConfig,
     pub allowed_forward_targets: Vec<crate::node::core::config::AllowedForwardTarget>,
     pub tunnel_rules: Vec<crate::node::core::config::TunnelRule>,
@@ -273,6 +275,8 @@ impl NodeSessionConfig {
             test_outgoing_password: None,
             #[cfg(test)]
             test_prepared_networks: TestPreparedNetworks::default(),
+            #[cfg(test)]
+            test_peer_closed_gate: TestPeerClosedGate::default(),
             network: DesktopNetworkConfig::default(),
             allowed_forward_targets: Vec::new(),
             tunnel_rules: Vec::new(),
@@ -310,6 +314,69 @@ impl TestPreparedNetworks {
 
     fn take(&self) -> Option<DesktopNetwork> {
         self.0.lock().unwrap().pop_front()
+    }
+}
+
+#[cfg(test)]
+struct PeerClosedGateEntry {
+    peer: NodeId,
+    generation: u64,
+    reached: Option<oneshot::Sender<()>>,
+    release: Option<oneshot::Receiver<()>>,
+    processed: Option<oneshot::Sender<()>>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Default)]
+struct TestPeerClosedGate(Arc<std::sync::Mutex<Option<PeerClosedGateEntry>>>);
+
+#[cfg(test)]
+impl TestPeerClosedGate {
+    #[cfg(feature = "node")]
+    fn arm(
+        &self,
+        peer: NodeId,
+        generation: u64,
+    ) -> (
+        oneshot::Receiver<()>,
+        oneshot::Sender<()>,
+        oneshot::Receiver<()>,
+    ) {
+        let (reached_tx, reached_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let (processed_tx, processed_rx) = oneshot::channel();
+        *self.0.lock().unwrap() = Some(PeerClosedGateEntry {
+            peer,
+            generation,
+            reached: Some(reached_tx),
+            release: Some(release_rx),
+            processed: Some(processed_tx),
+        });
+        (reached_rx, release_tx, processed_rx)
+    }
+
+    fn before_send(&self, peer: NodeId, generation: u64) -> Option<oneshot::Receiver<()>> {
+        let mut guard = self.0.lock().unwrap();
+        let entry = guard.as_mut()?;
+        if entry.peer != peer || entry.generation != generation {
+            return None;
+        }
+        if let Some(reached) = entry.reached.take() {
+            let _ = reached.send(());
+        }
+        entry.release.take()
+    }
+
+    fn notify_processed(&self, peer: NodeId, generation: u64) {
+        let mut guard = self.0.lock().unwrap();
+        if guard
+            .as_ref()
+            .is_some_and(|entry| entry.peer == peer && entry.generation == generation)
+            && let Some(mut entry) = guard.take()
+            && let Some(processed) = entry.processed.take()
+        {
+            let _ = processed.send(());
+        }
     }
 }
 
@@ -4789,6 +4856,8 @@ async fn run_session<B>(
                 let preparation_slots = recovery_preparations.clone();
                 #[cfg(test)]
                 let test_networks = config.test_prepared_networks.clone();
+                #[cfg(test)]
+                let peer_closed_gate = config.test_peer_closed_gate.clone();
                 peer_tasks.spawn(async move {
                     let mut suspected_at = None;
                     let mut preparing = JoinSet::new();
@@ -4852,6 +4921,10 @@ async fn run_session<B>(
                     } else {
                         None
                     };
+                    #[cfg(test)]
+                    if let Some(release) = peer_closed_gate.before_send(peer, generation) {
+                        let _ = release.await;
+                    }
                     if closed_inputs
                         .send(SessionInput::PeerClosed {
                             peer,
@@ -5072,6 +5145,10 @@ async fn run_session<B>(
                     &fast_recoveries,
                 )
                 .await;
+                #[cfg(test)]
+                config
+                    .test_peer_closed_gate
+                    .notify_processed(peer, generation);
             }
             Wake::ReconnectProbe(peer, index, ready) => {
                 let Some(probe) = reconnect_probes
