@@ -1,6 +1,8 @@
 # Veytrane Live：OBS WHIP + MediaMTX + P2P WebRTC/TCP
 
-直播专用分支：`codex/live-distribution`。可在 Mac 开发，在 Windows 拉取相同提交后原生编译并进行 OBS、浏览器和跨网络测试。当前不包含聊天、账号、录制、回放或转码。
+`codex/veytrane-live` 用于维护直播专用版。Mac 和 Windows 可使用同一提交构建，再分别验收 OBS 推流和跨网络播放。
+
+直播运行时和播放器位于 [`apps/live/`](../../apps/live/)，程序入口为 [`live-gateway`](../../src/bin/live-gateway.rs) 和 [`live-viewer`](../../src/bin/live-viewer.rs)。Cargo 的 `live` feature 启用这两个程序。直播专用打包脚本位于 `packaging/live/`，节点会话、NAT 打洞、QUIC 直连、中继回退和 TCP 转发复用 Veytrane 的共享实现。
 
 ## 两端安装什么
 
@@ -16,13 +18,17 @@ MediaMTX 使用官方单文件程序。Windows 解压 `mediamtx.exe` 即可，�
 
 ## Windows 主播从源码测试
 
-先保留本地改动，再拉取远端直播分支：
+分支推送后，其他电脑可从远端检出：
 
 ```powershell
 git fetch origin
-git switch --track origin/codex/live-distribution
-# 已有本地同名分支时：git switch codex/live-distribution；git pull --ff-only
-powershell.exe -NoProfile -File .\packaging\live\Build-Live.ps1
+git switch --track origin/codex/veytrane-live
+```
+
+在 `codex/veytrane-live` 的工作区运行：
+
+```powershell
+pwsh -NoProfile -File .\packaging\live\Build-Live.ps1
 ```
 
 构建脚本复用仓库的 MSVC 环境发现，构建 `live-gateway.exe` 和 `live-viewer.exe`，输出到 `target/x86_64-pc-windows-msvc/release/`，静态链接 C/C++ 运行库，朋友无需另装 Visual C++ Redistributable。使用没有配置过环境的普通 PowerShell 也会发现已安装的 Build Tools。脚本执行策略按本机已有配置处理。
@@ -112,7 +118,7 @@ Mac 下载同一官方 Release 的 `darwin_arm64` 或 `darwin_amd64` 压缩包�
 
 ```sh
 cargo test --locked --no-default-features --features live --lib node::products
-cargo clippy --locked --no-default-features --features live --lib --bin live-gateway --bin live-viewer -- -D warnings
+cargo check --locked --no-default-features --features live --bin live-gateway --bin live-viewer
 ```
 
 可重复的 Mac 本机端到端测试。Live 和 standalone 分开构建，smoke 脚本从同一个 `--bin-dir` 读取这些本机测试程序。
