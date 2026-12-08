@@ -165,6 +165,12 @@ fn write_record(line: String) {
     }
 }
 
+/// Whether this process was launched with a diagnostic file.
+#[cfg(feature = "live")]
+pub(crate) fn configured() -> bool {
+    SINK.get().is_some()
+}
+
 fn enabled() -> bool {
     let Some(slot) = SINK.get() else {
         return false;

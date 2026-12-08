@@ -239,10 +239,20 @@ pub fn capabilities(files: bool, speed: bool, tcp: bool) -> u64 {
     result
 }
 
+#[cfg(test)]
 async fn exchange<S: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
     send: &mut S,
     recv: &mut R,
     local: u64,
+) -> Result<u64> {
+    exchange_with_progress(send, recv, local, |_| {}).await
+}
+
+async fn exchange_with_progress<S: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
+    send: &mut S,
+    recv: &mut R,
+    local: u64,
+    progress: impl Fn(&'static str),
 ) -> Result<u64> {
     if local & REQUIRED != REQUIRED {
         return Err(invalid("本机缺少必需节点安全能力"));
@@ -257,19 +267,33 @@ async fn exchange<S: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
         ),
     )
     .await?;
+    progress("hello_sent");
     let remote = match read(recv).await?.message {
         NodeMessage::Hello { capabilities } if capabilities & REQUIRED == REQUIRED => capabilities,
         _ => return Err(invalid("对端缺少必需节点安全能力或协商顺序错误")),
     };
+    progress("hello_received");
     write(send, &NodeFrame::new(0, NodeMessage::Ready)).await?;
+    progress("ready_sent");
     if read(recv).await?.message != NodeMessage::Ready {
         return Err(invalid("节点能力确认顺序错误"));
     }
+    progress("ready_received");
     Ok(local & remote)
 }
 
 pub async fn negotiate(connection: &quinn::Connection, initiator: bool, local: u64) -> Result<u64> {
-    let result = tokio::time::timeout(NEGOTIATION_TIMEOUT, async {
+    negotiate_with_progress(connection, initiator, local, NEGOTIATION_TIMEOUT, |_| {}).await
+}
+
+pub async fn negotiate_with_progress(
+    connection: &quinn::Connection,
+    initiator: bool,
+    local: u64,
+    timeout: Duration,
+    progress: impl Fn(&'static str),
+) -> Result<u64> {
+    let result = tokio::time::timeout(timeout, async {
         if local & REQUIRED != REQUIRED {
             return Err(invalid("本机缺少必需节点安全能力"));
         }
@@ -279,7 +303,7 @@ pub async fn negotiate(connection: &quinn::Connection, initiator: bool, local: u
             connection.accept_bi().await
         }
         .map_err(|_| invalid("节点协商流不可用"))?;
-        let negotiated = exchange(&mut send, &mut recv, local).await?;
+        let negotiated = exchange_with_progress(&mut send, &mut recv, local, progress).await?;
         send.finish().map_err(|_| invalid("节点协商流关闭失败"))?;
         Ok(negotiated)
     })

@@ -79,6 +79,9 @@ fn settings(root: PathBuf, signal: String) -> NodeSettings {
 
 fn session(settings: &NodeSettings, loopback_test: bool) -> io::Result<control::NodeSessionConfig> {
     let mut config = settings.session().map_err(error)?;
+    if crate::transport::diagnostic::configured() {
+        config.negotiation_timeout = Duration::from_secs(15);
+    }
     config.tunnel_rules.clear(); // The host ForwardManager owns all local listeners.
     if loopback_test {
         config.network.stun_servers.clear();

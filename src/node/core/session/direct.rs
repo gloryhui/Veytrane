@@ -1,5 +1,6 @@
 //! Signal-free transport admission. All paths finish through the normal node auth gate.
 use super::*;
+use crate::node::core::wire::NEGOTIATION_TIMEOUT;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn dial(
@@ -59,7 +60,10 @@ pub(super) fn dial(
                 inputs.clone(),
                 auth,
                 verifier,
-                AttemptOptions { capabilities },
+                AttemptOptions {
+                    capabilities,
+                    negotiation_timeout: NEGOTIATION_TIMEOUT,
+                },
                 password,
                 None,
             )
@@ -125,7 +129,10 @@ pub(super) async fn accept(
             inputs.clone(),
             auth,
             verifier,
-            AttemptOptions { capabilities },
+            AttemptOptions {
+                capabilities,
+                negotiation_timeout: NEGOTIATION_TIMEOUT,
+            },
             password,
             None,
         )

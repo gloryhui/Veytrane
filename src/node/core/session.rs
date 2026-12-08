@@ -232,6 +232,7 @@ pub struct NodeSessionConfig {
     pub enable_speed: bool,
     pub enable_tcp: bool,
     pub max_peers: usize,
+    pub(crate) negotiation_timeout: Duration,
     pub signal_server: String,
     pub signal_tls: Option<crate::discovery::signal_tls::SignalTlsClient>,
     pub remote_auth: Option<RemoteVerifier>,
@@ -265,6 +266,7 @@ impl NodeSessionConfig {
             enable_speed: false,
             enable_tcp: true,
             max_peers: DEFAULT_MAX_PEERS,
+            negotiation_timeout: crate::node::core::wire::NEGOTIATION_TIMEOUT,
             signal_server: signal_server.into(),
             signal_tls: None,
             remote_auth: None,
@@ -4196,6 +4198,7 @@ async fn run_session<B>(
                         remote_verifier.clone(),
                         AttemptOptions {
                             capabilities: local_capabilities,
+                            negotiation_timeout: config.negotiation_timeout,
                         },
                         credentials.get(&node_id).cloned().or_else(|| {
                             #[cfg(test)]
@@ -5232,6 +5235,7 @@ async fn run_session<B>(
                     remote_verifier.clone(),
                     AttemptOptions {
                         capabilities: local_capabilities,
+                        negotiation_timeout: config.negotiation_timeout,
                     },
                     credentials.get(&peer).cloned().or_else(|| {
                         #[cfg(test)]
@@ -6059,6 +6063,7 @@ fn canonical_candidates(candidates: &[Candidate]) -> Vec<Candidate> {
 #[derive(Clone, Copy)]
 struct AttemptOptions {
     capabilities: u64,
+    negotiation_timeout: Duration,
 }
 
 struct AttemptPath {
@@ -6384,8 +6389,14 @@ async fn finish_peer_transport(
         "node_negotiate_responder"
     };
     log_stage(negotiation, "start");
-    let capabilities =
-        crate::node::core::wire::negotiate(connection, initiator, options.capabilities).await;
+    let capabilities = veytrane_node::wire::negotiate_with_progress(
+        connection,
+        initiator,
+        options.capabilities,
+        options.negotiation_timeout,
+        |message| log_stage(message, "ready"),
+    )
+    .await;
     log_stage(
         negotiation,
         if capabilities.is_ok() {
