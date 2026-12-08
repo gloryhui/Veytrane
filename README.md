@@ -130,9 +130,9 @@ Direct 连接成功时，业务数据在设备间传输，信令服务器负责�
 
 ## 系统架构
 
-通用版由**一个常驻 Agent 持有节点状态，桌面、CLI 和 Web 经本机 IPC 管理同一个节点**。授权 TCP 转发是标准版的默认业务。文件增强版在同一会话、认证和授权机制上装配文件能力。
+通用版由**一个常驻 Agent 持有节点状态，Web 和 CLI 经本机 IPC 管理节点**。GPUI 桌面是可选客户端，也经本机 IPC 管理同一个 Agent。标准版默认提供授权 TCP 转发和测速，文件增强版在同一节点上装配文件能力。
 
-![Veytrane 节点架构图：本机 IPC 与内置导航、TCP 和测速及可选文件，以及 QUIC 直连、信令协调与可选 UDP 中继。](docs/assets/readme/node-architecture.png)
+![Veytrane 节点架构图：Web 与 CLI 管理、可选 GPUI 桌面、节点业务及 QUIC 连接。](docs/assets/readme/node-architecture.png)
 
 [打开新版交互架构图](architecture/layer-review.html)可在本地浏览器离线查看，支持八种主题、独立亮暗切换和整图 PNG 导出。
 
@@ -154,7 +154,7 @@ Direct 连接成功时，业务数据在设备间传输，信令服务器负责�
 | --- | --- |
 | `p2p-agent` | 常驻无 GUI 节点，持有身份、连接和转发监听。文件增强版启用后管理文件任务。 |
 | `p2p-node` | 管理同一 Agent 的 CLI。`p2p-node web` 可启动只监听回环地址的管理网关。 |
-| `p2p-desktop` | GPUI 工作台，通过 IPC 管理 Agent。标准桌面用 `desktop-client`，增强桌面用 `desktop-files`。 |
+| `p2p-desktop`（可选） | GPUI 工作台，通过 IPC 管理 Agent。标准桌面用 `desktop-client`，增强桌面用 `desktop-files`。 |
 | `p2p_file` | 独立 CLI。`p2p_file signal-server` 可自建信令，负责发现和候选交换，并支持可选 TLS 与 UDP Relay。 |
 | `p2p-sub2api-gateway` / `sub2api-client` | 独立的 Sub2API 专用组合，使用独立身份和受限服务范围。 |
 
@@ -164,16 +164,16 @@ Direct 连接成功时，业务数据在设备间传输，信令服务器负责�
 
 ### 文件增强版
 
-| 版型 | Agent、CLI 与 Web | GPUI | 文件能力 |
+| 版型 | Agent、CLI 与 Web | 可选 GPUI 桌面 | 文件能力 |
 | --- | --- | --- | --- |
 | 标准版（默认） | `agent-standard` | `desktop-client` | 提供 TCP 转发和测速。原生文件收发未编入发行二进制。 |
 | 文件增强版 | `agent-full` | `desktop-files` | 追加 `veytrane-files` 的执行和各入口。两端须显式启用文件能力并完成授权。 |
 
-默认 Cargo 构建和发行脚本使用标准版。增强版 Agent、CLI 可用 `--no-default-features --features agent-full` 构建。发行脚本通过 `--with-files`（PowerShell 为 `-WithFiles`）生成文件增强包。两种版型共用数据目录、IPC v1 和节点协议，初始配置均关闭文件能力。已有节点切回标准版前，按[宿主升级说明](packaging/node/README.md)先关闭文件能力。
+默认 Cargo 构建产出标准版 Agent 和 CLI，并包含 Web 管理。增强版 Agent、CLI 可用 `--no-default-features --features agent-full` 构建。两种版型共用数据目录、IPC v1 和节点协议，初始配置均关闭文件能力。已有节点切回标准版前，按[宿主升级说明](packaging/node/README.md)先关闭文件能力。
 
 ### 原生桌面
 
-桌面构建需要对应平台的图形依赖，见[桌面构建与运行](packaging/RUNNING.md)。
+需要原生窗口时，按需构建桌面或使用对应平台的桌面打包脚本。桌面脚本默认生成标准桌面包，加 `--with-files`（PowerShell 为 `-WithFiles`）生成文件增强桌面包。图形依赖和手动生成候选包的流程见[桌面构建与运行](packaging/RUNNING.md)。
 ```sh
 cargo build --locked --release --no-default-features --features desktop-client --bin p2p-desktop
 cargo build --locked --release --no-default-features --features agent-standard --bin p2p-agent --bin p2p-node

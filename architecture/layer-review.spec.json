@@ -23,10 +23,11 @@
     {"id":"relay","label":"可选中继数据","color":"orange","dash":true}
   ],
   "groups": [
-    {"id":"agent-process","x":26,"y":285,"w":1188,"h":166,"color":"cyan","label":"p2p-agent 进程 · 管理与导航"}
+    {"id":"agent-process","x":26,"y":285,"w":1188,"h":166,"color":"cyan","label":"p2p-agent 进程"}
   ],
   "nodes": [
-    {"id":"clients","layer":"entry","x":44,"y":154,"w":752,"h":106,"title":"GPUI 桌面与管理 CLI","sub":"p2p-desktop · p2p-node","lines":["查看设备、授权服务与转发，提交管理命令","p2p-node web 可另起回环 Web 进程，经同一本机 IPC 管理 Agent"]},
+    {"id":"cli","layer":"entry","x":44,"y":154,"w":352,"h":106,"title":"管理 CLI","sub":"p2p-node · apps/node-cli","lines":["查询状态、提交配置、管理转发","p2p-node web 可独立提供回环页面"]},
+    {"id":"desktop","layer":"entry","x":444,"y":154,"w":352,"h":106,"title":"GPUI 桌面 · 可选","sub":"p2p-desktop · apps/desktop","dashed":true,"lines":["通过本机 IPC 管理同一个 Agent","按需构建标准或文件增强桌面包"]},
     {"id":"browser","layer":"entry","x":844,"y":154,"w":352,"h":106,"title":"浏览器","sub":"本机服务导航与节点管理","lines":["查看端口映射与节点连接日志"]},
     {"id":"host","layer":"manage","x":44,"y":308,"w":752,"h":124,"title":"Agent 宿主与本机管理契约","sub":"apps/agent · crates/veytrane-management","lines":["Unix socket / Windows 命名管道 · IPC v1","持有节点数据目录，处理配置 revision、请求去重与核心重建","通过 IPC 读取有界的连接阶段日志"]},
     {"id":"web","layer":"manage","x":844,"y":308,"w":352,"h":124,"title":"内置服务导航","sub":"apps/web-management","lines":["配置启用后监听 127.0.0.1:3001","核心重建期间保留 HTTP","连接日志按节点筛选"]},
@@ -46,7 +47,8 @@
     {"x":44,"y":1462,"w":1152,"text":"发现记录只提供地址提示，设备信任和资源权限由认证授权流程决定。","align":"center","dim":true}
   ],
   "edges": [
-    {"from":"clients.b","to":"host.t","flow":"ipc","label":"管理请求","labelPos":[462,278]},
+    {"from":"cli.b","to":"host.t@176px","flow":"ipc","label":"管理请求","labelPos":[269,278]},
+    {"from":"desktop.b","to":"host.t@576px","flow":"ipc","label":"管理请求","labelPos":[669,278]},
     {"from":"browser.b","to":"web.t","flow":"http","label":"页面 / API","labelPos":[1068,278]},
     {"from":"web.l","to":"host.r","flow":"ipc","label":"IPC","labelPos":[820,356]},
     {"from":"host.b","to":"composition.t","flow":"assemble","label":"通用节点"},
