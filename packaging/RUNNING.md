@@ -1,5 +1,7 @@
 # Veytrane 桌面候选包
 
+标准 Agent、Web 与 CLI 是默认开发和交付路径，桌面发行保留在 `main` 作为可选。桌面包按目标平台在本机按需构建；需要 GitHub Actions 候选包时，手动运行 `GPUI desktop build matrix` 并勾选 `package_desktop`。PR 继续运行现有产品验证，但不会生成或上传桌面候选。
+
 标准版包含设备连接、TCP 转发、测速和本机管理。文件增强版增加原生文件工作台和 Web 文件面板。两个版型都需要同一提交的桌面、Agent 和 CLI。桌面通过 IPC 附着已运行 Agent，退出桌面后 Agent 继续工作。
 
 三平台构建脚本默认产出标准候选。Shell 和 BAT 使用 `--with-files`，PowerShell 使用 `-WithFiles` 产出文件增强候选。增强归档带 `-files` 后缀，CI 资产名以 `veytrane-files-` 开头。对于已有节点，按[宿主升级说明](node/README.md)保留身份、配置及任务数据。

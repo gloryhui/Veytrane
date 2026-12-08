@@ -5,6 +5,12 @@ on:
   # PR checks are sufficient; avoid duplicate push runs for the same head.
   pull_request:
   workflow_dispatch:
+    inputs:
+      package_desktop:
+        description: Build and upload optional desktop release candidates
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -108,7 +114,7 @@ jobs:
           cargo test --locked --no-default-features --features standalone --test signaling_tls_cli --target ${{ matrix.target }} -- --nocapture
           cargo test --locked --no-default-features --features standalone-files --test signaling_tls_cli --target ${{ matrix.target }} -- --nocapture
       - name: Build optimized native candidates
-        if: matrix.target != 'x86_64-apple-darwin' && runner.os != 'Windows'
+        if: github.event_name == 'workflow_dispatch' && inputs.package_desktop && matrix.target != 'x86_64-apple-darwin' && runner.os != 'Windows'
         env:
           MACOSX_DEPLOYMENT_TARGET: '13.0'
         run: |
@@ -117,21 +123,21 @@ jobs:
           cargo build --locked --release --no-default-features --features desktop-files --bin p2p-desktop --target ${{ matrix.target }} --target-dir target/desktop-files
           cargo build --locked --release --no-default-features --features agent-full --bin p2p-agent --bin p2p-node --target ${{ matrix.target }} --target-dir target/desktop-files
       - name: Package and verify the literal-head native candidates
-        if: matrix.target != 'x86_64-apple-darwin' && runner.os != 'Windows'
+        if: github.event_name == 'workflow_dispatch' && inputs.package_desktop && matrix.target != 'x86_64-apple-darwin' && runner.os != 'Windows'
         run: |
           python scripts/package-desktop.py --binary target/desktop-standard/${{ matrix.target }}/release/${{ matrix.executable }} --target ${{ matrix.target }} --edition standard --output "${{ runner.temp }}/p2p-desktop-candidate"
           python scripts/verify-desktop-package.py "${{ runner.temp }}/p2p-desktop-candidate/candidate.json"
           python scripts/package-desktop.py --binary target/desktop-files/${{ matrix.target }}/release/${{ matrix.executable }} --target ${{ matrix.target }} --edition files --output "${{ runner.temp }}/p2p-desktop-candidate-files"
           python scripts/verify-desktop-package.py "${{ runner.temp }}/p2p-desktop-candidate-files/candidate.json"
       - name: Build and verify the Windows x64 native candidates
-        if: runner.os == 'Windows'
+        if: github.event_name == 'workflow_dispatch' && inputs.package_desktop && runner.os == 'Windows'
         shell: pwsh
         run: |
           ./packaging/windows-x64/build.ps1 -Output "${{ runner.temp }}/p2p-desktop-candidate"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./packaging/windows-x64/build.ps1 -WithFiles -Output "${{ runner.temp }}/p2p-desktop-candidate-files"
       - name: Verify the native Intel Mac build and packaging entrypoint
-        if: matrix.target == 'x86_64-apple-darwin'
+        if: github.event_name == 'workflow_dispatch' && inputs.package_desktop && matrix.target == 'x86_64-apple-darwin'
         run: |
           ./packaging/macos-x86_64/build.sh --output "${{ runner.temp }}/p2p-desktop-candidate"
           ./packaging/macos-x86_64/build.sh --with-files --output "${{ runner.temp }}/p2p-desktop-candidate-files"
@@ -141,6 +147,7 @@ jobs:
           cargo clippy --locked --no-default-features --features gui --all-targets --target ${{ matrix.target }} -- -D warnings
           cargo clippy --locked --no-default-features --features node,desktop-files --all-targets --target ${{ matrix.target }} -- -D warnings
       - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch' && inputs.package_desktop
         with:
           name: veytrane-${{ matrix.target }}-${{ github.event.pull_request.head.sha || github.sha }}
           path: |
@@ -152,6 +159,7 @@ jobs:
           retention-days: 14
           compression-level: 0
       - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch' && inputs.package_desktop
         with:
           name: veytrane-files-${{ matrix.target }}-${{ github.event.pull_request.head.sha || github.sha }}
           path: |
@@ -163,7 +171,7 @@ jobs:
           retention-days: 14
           compression-level: 0
       - name: Package lightweight macOS app with license material
-        if: runner.os == 'macOS'
+        if: github.event_name == 'workflow_dispatch' && inputs.package_desktop && runner.os == 'macOS'
         run: |
           python scripts/package-desktop.py --binary target/desktop-standard/${{ matrix.target }}/release/${{ matrix.executable }} --target ${{ matrix.target }} --output "${{ runner.temp }}/p2p-desktop-app-only" --app-only
           cd "${{ runner.temp }}/p2p-desktop-app-only"
@@ -173,7 +181,7 @@ jobs:
           codesign --verify --strict "${{ runner.temp }}/p2p-desktop-app-only-unpacked/Veytrane.app"
           "${{ runner.temp }}/p2p-desktop-app-only-unpacked/Veytrane.app/Contents/MacOS/p2p-desktop" --build-info
       - uses: actions/upload-artifact@v4
-        if: runner.os == 'macOS'
+        if: github.event_name == 'workflow_dispatch' && inputs.package_desktop && runner.os == 'macOS'
         with:
           name: veytrane-app-only-${{ matrix.target }}-${{ github.event.pull_request.head.sha || github.sha }}
           path: |
