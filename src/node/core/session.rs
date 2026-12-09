@@ -235,6 +235,7 @@ pub struct NodeSessionConfig {
     pub(crate) negotiation_timeout: Duration,
     pub signal_server: String,
     pub signal_tls: Option<crate::discovery::signal_tls::SignalTlsClient>,
+    pub(crate) wait_for_online_peer: Option<NodeId>,
     pub remote_auth: Option<RemoteVerifier>,
     pub trusted_devices: Vec<crate::node::core::trusted_devices::TrustedDevice>,
     #[cfg(test)]
@@ -269,6 +270,7 @@ impl NodeSessionConfig {
             negotiation_timeout: crate::node::core::wire::NEGOTIATION_TIMEOUT,
             signal_server: signal_server.into(),
             signal_tls: None,
+            wait_for_online_peer: None,
             remote_auth: None,
             trusted_devices: Vec::new(),
             #[cfg(test)]
@@ -427,6 +429,10 @@ pub enum SessionEvent {
         peer: NodeId,
         generation: u64,
         state: PeerLifecycle,
+    },
+    PeerWaitingForOnline {
+        peer: NodeId,
+        generation: u64,
     },
     SignalIdentityRegistered(NodeId),
     ShortIdRegistered(ShortId),
@@ -1795,6 +1801,7 @@ async fn run_session<B>(
     // Candidate sets are bound to the same peer generation as authenticated connections.
     let mut peer_candidates: HashMap<NodeId, (u64, Vec<Candidate>)> = HashMap::new();
     let mut fresh_lookup_peers = HashSet::new();
+    let mut wait_for_online_generation: Option<u64> = None;
     let mut attempt_routes: HashMap<(NodeId, u64), NetworkRoute> = HashMap::new();
     let mut connection_routes: HashMap<NodeId, NetworkRoute> = HashMap::new();
     let mut pending_inbound: HashMap<(NodeId, u64), mpsc::Sender<(NetworkRoute, quinn::Incoming)>> =
@@ -3948,15 +3955,31 @@ async fn run_session<B>(
                 }
                 SignalMessage::PeerPending { node_id } => {
                     if peers.state(node_id) == Some(&PeerLifecycle::PeerPending) {
-                        emit_peer_state(
-                            &events,
-                            node_id,
-                            peers.generation(node_id).unwrap_or_default(),
-                            PeerLifecycle::PeerPending,
-                        )
-                        .await;
-                        emit_lifecycle(&events, NetworkLifecycle::PeerPending { peer: node_id })
+                        let generation = peers.generation(node_id).unwrap_or_default();
+                        if config.wait_for_online_peer == Some(node_id) {
+                            wait_for_online_generation = Some(generation);
+                            #[cfg(feature = "node-runtime")]
+                            udp_diag::peer_lookup(node_id, generation, "waiting_for_online");
+                            let _ = events
+                                .send(SessionEvent::PeerWaitingForOnline {
+                                    peer: node_id,
+                                    generation,
+                                })
+                                .await;
+                        } else {
+                            emit_peer_state(
+                                &events,
+                                node_id,
+                                generation,
+                                PeerLifecycle::PeerPending,
+                            )
                             .await;
+                            emit_lifecycle(
+                                &events,
+                                NetworkLifecycle::PeerPending { peer: node_id },
+                            )
+                            .await;
+                        }
                     }
                 }
                 SignalMessage::PeerCandidates {
@@ -5366,8 +5389,15 @@ async fn run_session<B>(
                         .await;
                 }
                 for (peer, generation) in peers.expired_lookups(time::Instant::now()) {
+                    if config.wait_for_online_peer == Some(peer)
+                        && wait_for_online_generation == Some(generation)
+                    {
+                        continue;
+                    }
                     let state = PeerLifecycle::Failed("目标离线或候选等待超时，请重试连接".into());
                     if peers.transition(peer, generation, state.clone()) {
+                        #[cfg(feature = "node-runtime")]
+                        udp_diag::peer_lookup(peer, generation, "timed_out");
                         fresh_lookup_peers.remove(&peer);
                         for (id, rule) in &waiting_tunnels {
                             if rule.peer_node_id == peer.to_hex() {

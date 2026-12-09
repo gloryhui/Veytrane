@@ -282,6 +282,22 @@ pub(crate) fn signal_state(state: &'static str, retry: Option<(u32, Duration)>) 
     );
 }
 
+pub(crate) fn peer_lookup(peer: NodeId, generation: u64, stage: &'static str) {
+    if !enabled() {
+        return;
+    }
+    write_record(
+        serde_json::json!({
+            "ts_unix_ms": timestamp_ms(),
+            "event": "peer_lookup",
+            "peer": peer.to_hex(),
+            "generation": generation,
+            "stage": stage,
+        })
+        .to_string(),
+    );
+}
+
 pub(crate) fn quic_udp_socket(
     local: Option<SocketAddr>,
     max_tx_segments: usize,
