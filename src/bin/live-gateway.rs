@@ -1,6 +1,6 @@
 //! Isolated broadcaster gateway. MediaMTX remains an unmodified external process.
 use clap::Parser;
-use p2p_file::node::products::live;
+use p2p_file::{net::NetworkFamilies, node::products::live};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -18,6 +18,9 @@ struct Args {
     /// Isolated same-machine test only: no STUN, include loopback candidates.
     #[arg(long)]
     loopback_test: bool,
+    /// IP address family for peer connections.
+    #[arg(long, value_enum, default_value = "dual-stack")]
+    ip_family: NetworkFamilies,
     /// Create a private, bounded UDP/PUNCH JSONL diagnostic file.
     #[arg(long, value_name = "PATH")]
     diagnostic_log: Option<PathBuf>,
@@ -51,8 +54,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         return Ok(());
     }
-    let result = live::run_gateway(&root, args.loopback_test).await;
+    let result = live::run_gateway(&root, args.loopback_test, args.ip_family).await;
     p2p_file::transport::diagnostic::live_exit(result.is_ok());
     result?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ip_family_accepts_ipv4_only_and_defaults_to_dual_stack() {
+        let args = Args::try_parse_from(["live-gateway", "--data-dir", "."]).unwrap();
+        assert_eq!(args.ip_family, NetworkFamilies::DualStack);
+        let args = Args::try_parse_from([
+            "live-gateway",
+            "--data-dir",
+            ".",
+            "--ip-family",
+            "ipv4-only",
+        ])
+        .unwrap();
+        assert_eq!(args.ip_family, NetworkFamilies::Ipv4Only);
+    }
 }

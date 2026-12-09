@@ -1,6 +1,6 @@
 //! Recipient executable: one adjacent profile, no login and no MediaMTX dependency.
 use clap::Parser;
-use p2p_file::node::products::live;
+use p2p_file::{net::NetworkFamilies, node::products::live};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -14,6 +14,9 @@ struct Args {
     no_browser: bool,
     #[arg(long)]
     loopback_test: bool,
+    /// IP address family for peer connections.
+    #[arg(long, value_enum, default_value = "dual-stack")]
+    ip_family: NetworkFamilies,
     /// Separate local identity directory for isolated tests.
     #[arg(long)]
     data_dir: Option<PathBuf>,
@@ -46,9 +49,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.data_dir.map(std::path::absolute).transpose()?,
         !args.no_browser,
         args.loopback_test,
+        args.ip_family,
     )
     .await;
     p2p_file::transport::diagnostic::live_exit(result.is_ok());
     result?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ip_family_accepts_ipv4_only_and_defaults_to_dual_stack() {
+        let args = Args::try_parse_from(["live-viewer"]).unwrap();
+        assert_eq!(args.ip_family, NetworkFamilies::DualStack);
+        let args = Args::try_parse_from(["live-viewer", "--ip-family", "ipv4-only"]).unwrap();
+        assert_eq!(args.ip_family, NetworkFamilies::Ipv4Only);
+    }
 }

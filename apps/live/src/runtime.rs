@@ -78,8 +78,13 @@ fn settings(root: PathBuf, signal: String) -> NodeSettings {
     settings
 }
 
-fn session(settings: &NodeSettings, loopback_test: bool) -> io::Result<control::NodeSessionConfig> {
+fn session(
+    settings: &NodeSettings,
+    loopback_test: bool,
+    families: crate::net::NetworkFamilies,
+) -> io::Result<control::NodeSessionConfig> {
     let mut config = settings.session().map_err(error)?;
+    config.network.families = families;
     if crate::transport::diagnostic::configured() {
         config.negotiation_timeout = Duration::from_secs(15);
     }
@@ -342,7 +347,11 @@ async fn read_only_http(State(client): State<reqwest::Client>, request: Request)
     result
 }
 
-pub async fn run_gateway(root: &Path, loopback_test: bool) -> io::Result<()> {
+pub async fn run_gateway(
+    root: &Path,
+    loopback_test: bool,
+    families: crate::net::NetworkFamilies,
+) -> io::Result<()> {
     crate::storage::permissions::ensure_directory(root)?;
     let _lock = InstanceLock::acquire(&root.join("gateway.lock")).map_err(error)?;
     let identity = Identity::load(&root.join("identity.key")).map_err(error)?;
@@ -365,7 +374,7 @@ pub async fn run_gateway(root: &Path, loopback_test: bool) -> io::Result<()> {
     println!(
         "Veytrane Live 主播网关\nOBS WHIP：http://127.0.0.1:18891/live/whip\n仅发布观看网页和媒体通道；不录制、不提供管理接口。"
     );
-    let result = gateway_loop(identity, s, loopback_test, &mut web).await;
+    let result = gateway_loop(identity, s, loopback_test, families, &mut web).await;
     if !web.is_finished() {
         web.abort();
         let _ = web.await;
@@ -377,12 +386,14 @@ async fn gateway_loop(
     identity: Identity,
     s: NodeSettings,
     loopback_test: bool,
+    families: crate::net::NetworkFamilies,
     web: &mut tokio::task::JoinHandle<io::Result<()>>,
 ) -> io::Result<()> {
     let shutdown = tokio::signal::ctrl_c();
     tokio::pin!(shutdown);
     loop {
-        let (control, mut events) = runtime::spawn(identity.clone(), session(&s, loopback_test)?)?;
+        let (control, mut events) =
+            runtime::spawn(identity.clone(), session(&s, loopback_test, families)?)?;
         let mut allowed = BTreeSet::new();
         let mut policy = super::recovery::GatewayRecovery::default();
         let started = Instant::now();
@@ -426,6 +437,7 @@ pub async fn run_viewer(
     root: Option<PathBuf>,
     browser: bool,
     loopback_test: bool,
+    families: crate::net::NetworkFamilies,
 ) -> io::Result<()> {
     let profile: ViewerProfile = serde_json::from_slice(&std::fs::read(profile)?)
         .map_err(|_| error("观看配置无效；请使用主播提供的 live-viewer.json"))?;
@@ -447,7 +459,7 @@ pub async fn run_viewer(
     let mut opened = false;
     println!("Veytrane Live 观看端\n观看地址：{VIEWER_URL}\n保持此窗口运行，Ctrl+C 退出。");
     loop {
-        let mut config = session(&s, loopback_test)?;
+        let mut config = session(&s, loopback_test, families)?;
         config.wait_for_online_peer = Some(peer);
         let (control, mut events) = runtime::spawn(identity.clone(), config)?;
         let mut forwards = ForwardManager::default();
@@ -598,8 +610,7 @@ mod tests {
         let password = SecretPassword::generate().unwrap();
         let mut settings = settings(std::env::temp_dir(), signal_address);
         settings.remote_auth = Some(RemoteVerifier::create(&password).unwrap());
-        let mut host_config = session(&settings, true).unwrap();
-        host_config.network.families = crate::net::NetworkFamilies::Ipv6Only;
+        let host_config = session(&settings, true, crate::net::NetworkFamilies::Ipv6Only).unwrap();
         let mut viewer_config = host_config.clone();
         viewer_config.wait_for_online_peer = Some(host_id);
         let (viewer, mut events) = runtime::spawn(Identity::generate(), viewer_config).unwrap();
