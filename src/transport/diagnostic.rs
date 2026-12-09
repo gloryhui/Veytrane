@@ -306,9 +306,13 @@ pub(crate) fn quic_udp_error(
     local: Option<SocketAddr>,
     transmit: Option<&quinn::udp::Transmit<'_>>,
     error: &io::Error,
+    handled_as_packet_loss: bool,
 ) {
     if error.kind() != io::ErrorKind::WouldBlock && enabled() {
-        write_record(quic_udp_error_record(operation, local, transmit, error).to_string());
+        write_record(
+            quic_udp_error_record(operation, local, transmit, error, handled_as_packet_loss)
+                .to_string(),
+        );
     }
 }
 
@@ -317,6 +321,7 @@ fn quic_udp_error_record(
     local: Option<SocketAddr>,
     transmit: Option<&quinn::udp::Transmit<'_>>,
     error: &io::Error,
+    handled_as_packet_loss: bool,
 ) -> serde_json::Value {
     let remote = transmit.map(|packet| packet.destination);
     serde_json::json!({
@@ -331,6 +336,7 @@ fn quic_udp_error_record(
         "segment_size": transmit.and_then(|packet| packet.segment_size),
         "error_kind": format!("{:?}", error.kind()),
         "os_error": error.raw_os_error(),
+        "handled_as_packet_loss": handled_as_packet_loss,
     })
 }
 
@@ -716,6 +722,7 @@ mod tests {
             Some("[::]:41000".parse().unwrap()),
             Some(&transmit),
             &io::Error::from_raw_os_error(10040),
+            true,
         );
         assert_eq!(record["event"], "quic_udp_error");
         assert_eq!(record["local"], "[::]:41000");
@@ -725,6 +732,7 @@ mod tests {
         assert_eq!(record["udp_payload_bytes"], 18);
         assert_eq!(record["segment_size"], 9);
         assert_eq!(record["os_error"], 10040);
+        assert_eq!(record["handled_as_packet_loss"], true);
         assert!(!record.to_string().contains("opaque test packet"));
     }
 
