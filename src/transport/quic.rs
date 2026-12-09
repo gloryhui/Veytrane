@@ -42,6 +42,8 @@ const PUNCH_PROBE_PADDING_LEN: usize = 16;
 const PUNCH_EVENT_CAPACITY: usize = 4;
 const MAX_PUNCH_SOURCES_PER_ROUTE: usize = 8;
 const MAX_AUTHORIZED_PUNCH_SOURCES: usize = 128;
+#[cfg(windows)]
+const WSAEMSGSIZE: i32 = 10040;
 
 /// ALPN 标识，防止连到别的 QUIC 服务上。
 pub const ALPN: &[u8] = b"p2pfile/1";
@@ -709,6 +711,13 @@ struct PunchAwareUdpSocket {
 }
 
 impl PunchAwareUdpSocket {
+    fn send_error_is_packet_loss(_error: &io::Error) -> bool {
+        #[cfg(windows)]
+        return _error.raw_os_error() == Some(WSAEMSGSIZE);
+        #[cfg(not(windows))]
+        false
+    }
+
     fn filter_probes(
         &self,
         buffers: &mut [IoSliceMut<'_>],
@@ -777,9 +786,17 @@ impl AsyncUdpSocket for PunchAwareUdpSocket {
     }
 
     fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> io::Result<()> {
-        self.io.try_io(Interest::WRITABLE, || {
+        let result = self.io.try_io(Interest::WRITABLE, || {
             self.state.try_send((&*self.io).into(), transmit)
-        })
+        });
+        if let Err(error) = &result
+            && Self::send_error_is_packet_loss(error)
+        {
+            // Leave this datagram unacknowledged so Quinn can detect the loss.
+            // Surfacing the socket error would stop the connection driver.
+            return Ok(());
+        }
+        result
     }
 
     fn poll_recv(
@@ -1117,6 +1134,52 @@ mod tests {
             expected,
             "必须复用同一个本地端口"
         );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_oversized_send_is_packet_loss_and_socket_keeps_working() {
+        let socket = Arc::new(UdpSocket::bind("[::1]:0").await.unwrap());
+        let adapter = PunchAwareUdpSocket {
+            state: quinn::udp::UdpSocketState::new((&*socket).into()).unwrap(),
+            io: Arc::clone(&socket),
+            router: PunchRouter::default(),
+        };
+        assert!(!PunchAwareUdpSocket::send_error_is_packet_loss(
+            &io::Error::from_raw_os_error(10054),
+        ));
+        assert!(!PunchAwareUdpSocket::send_error_is_packet_loss(
+            &io::ErrorKind::WouldBlock.into(),
+        ));
+
+        let receiver = UdpSocket::bind("[::1]:0").await.unwrap();
+        let destination = receiver.local_addr().unwrap();
+        let oversized = vec![0x5a; u16::MAX as usize + 1];
+        let original_error = socket.send_to(&oversized, destination).await.unwrap_err();
+        assert_eq!(original_error.raw_os_error(), Some(WSAEMSGSIZE));
+
+        let transmit = quinn::udp::Transmit {
+            destination,
+            ecn: None,
+            contents: &oversized,
+            segment_size: None,
+            src_ip: None,
+        };
+        socket.writable().await.unwrap();
+        adapter.try_send(&transmit).unwrap();
+        let normal = quinn::udp::Transmit {
+            contents: b"adapter send",
+            ..transmit
+        };
+        adapter.try_send(&normal).unwrap();
+        let mut buffer = [0; 64];
+        let (size, source) =
+            tokio::time::timeout(Duration::from_secs(2), receiver.recv_from(&mut buffer))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(&buffer[..size], b"adapter send");
+        assert_eq!(source, socket.local_addr().unwrap());
     }
 
     #[tokio::test]
