@@ -675,12 +675,17 @@ async fn recovery_punch_is_immediate_and_reuses_the_token_each_second() {
         "a validated reply keeps the attempt at the deadline"
     );
     assert!(
-        progress.try_supersede(),
-        "a fresh signal offer can still replace an unverified attempt"
+        !newer_offer_can_supersede(
+            Some(&PeerLifecycle::Authenticating),
+            token,
+            PunchToken::random(),
+            &progress,
+        ),
+        "a new offer must wait for a matched path to finish"
     );
     assert!(
-        !progress.receive_punch(),
-        "ignore a reply after supersession"
+        progress.begin_transport(),
+        "the matched path can complete the transport handshake"
     );
 
     let stalled = AttemptProgress::default();
@@ -935,6 +940,7 @@ async fn expired_pending_lookup_releases_its_private_socket() {
             route: 2,
             network,
             tasks: HashMap::new(),
+            last_published: None,
         },
     )]);
     let mut pending = HashSet::from([peer]);

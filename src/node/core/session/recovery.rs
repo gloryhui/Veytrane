@@ -4,6 +4,7 @@ use std::{collections::BTreeSet, time::SystemTime};
 
 pub(super) const SAMPLE: Duration = Duration::from_secs(5);
 const REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
+const RAPID_RECOVERY_COOLDOWN: Duration = Duration::from_secs(60);
 const PATH_PROBE_INTERVAL: Duration = Duration::from_secs(1);
 const PATH_IDLE_CHECK: Duration = Duration::from_secs(5);
 pub(super) const RAPID_RECOVERY_ROUNDS: u8 = 3;
@@ -160,7 +161,7 @@ struct Attempt {
     transport_ok: bool,
     auth_failed: bool,
     rapid_recovery_rounds: u8,
-    rapid_recovery_stopped: bool,
+    rapid_resume_at: Option<Duration>,
     connected_before: bool,
     failures: u32,
     transport_failures: VecDeque<Duration>,
@@ -263,14 +264,21 @@ impl Recovery {
         }
         let now = self.started.elapsed();
         match state {
-            PeerLifecycle::Punching | PeerLifecycle::Authenticating => a.transport_attempted = true,
+            PeerLifecycle::Punching | PeerLifecycle::Authenticating => {
+                a.transport_attempted = true;
+                if a.rapid_resume_at.is_some_and(|deadline| now >= deadline) {
+                    a.rapid_recovery_rounds = 0;
+                    a.rapid_resume_at = None;
+                    a.transport_failures.clear();
+                }
+            }
             PeerLifecycle::Negotiating | PeerLifecycle::RemoteAuthPending => a.transport_ok = true,
             PeerLifecycle::Connected(_) => {
                 a.connected_before = true;
                 a.transport_ok = true;
                 a.auth_failed = false;
                 a.rapid_recovery_rounds = 0;
-                a.rapid_recovery_stopped = false;
+                a.rapid_resume_at = None;
                 a.failures = 0;
                 a.transport_failures.clear();
             }
@@ -320,7 +328,12 @@ impl Recovery {
     }
     pub(super) fn rapid_timeout_available(&self, peer: NodeId) -> bool {
         self.attempts.get(&peer).is_some_and(|attempt| {
-            !attempt.auth_failed && !attempt.transport_ok && !attempt.rapid_recovery_stopped
+            !attempt.auth_failed && !attempt.transport_ok && attempt.rapid_resume_at.is_none()
+        })
+    }
+    pub(super) fn waiting_to_resume(&self, peer: NodeId) -> bool {
+        self.attempts.get(&peer).is_some_and(|attempt| {
+            !attempt.auth_failed && !attempt.transport_ok && attempt.rapid_resume_at.is_some()
         })
     }
     pub(super) fn punch_timeout_action(
@@ -334,7 +347,7 @@ impl Recovery {
         if attempt.generation != generation
             || attempt.auth_failed
             || attempt.transport_ok
-            || attempt.rapid_recovery_stopped
+            || attempt.rapid_resume_at.is_some()
         {
             return PunchTimeoutAction::Ignore;
         }
@@ -342,7 +355,7 @@ impl Recovery {
             attempt.rapid_recovery_rounds += 1;
             PunchTimeoutAction::Rotate
         } else {
-            attempt.rapid_recovery_stopped = true;
+            attempt.rapid_resume_at = Some(self.started.elapsed() + RAPID_RECOVERY_COOLDOWN);
             attempt.transport_failures.clear();
             PunchTimeoutAction::Exhausted
         }
@@ -350,7 +363,7 @@ impl Recovery {
     pub(super) fn reset_punch_recovery(&mut self, peer: NodeId) {
         if let Some(attempt) = self.attempts.get_mut(&peer) {
             attempt.rapid_recovery_rounds = 0;
-            attempt.rapid_recovery_stopped = false;
+            attempt.rapid_resume_at = None;
         }
     }
     pub fn poll(&mut self, healthy: bool) -> Option<RecoveryAction> {
@@ -402,7 +415,9 @@ impl Recovery {
         let transport_failures = self
             .attempts
             .values()
-            .filter(|attempt| attempt.rapid_recovery_rounds == 0 || attempt.rapid_recovery_stopped)
+            .filter(|attempt| {
+                attempt.rapid_recovery_rounds == 0 || attempt.rapid_resume_at.is_some()
+            })
             .map(|attempt| attempt.transport_failures.len())
             .sum::<usize>();
         // Interface enumeration is topology evidence, not liveness evidence.
@@ -433,7 +448,7 @@ impl Recovery {
                 .iter()
                 .filter(|(_, attempt)| {
                     !attempt.auth_failed
-                        && (attempt.rapid_recovery_rounds == 0 || attempt.rapid_recovery_stopped)
+                        && (attempt.rapid_recovery_rounds == 0 || attempt.rapid_resume_at.is_some())
                         && attempt.transport_failures.len() >= 3
                 })
                 .filter(|(_, attempt)| {
@@ -493,7 +508,7 @@ mod tests {
     }
 
     #[test]
-    fn early_punch_retry_caps_port_groups_until_the_peer_recovers() {
+    fn early_punch_retry_caps_port_groups_and_resets_after_success() {
         let mut recovery = Recovery::default();
         let peer = crate::identity::Identity::generate().node_id();
         for generation in 1..=3 {
@@ -530,6 +545,36 @@ mod tests {
         transport_failure(&mut recovery, peer, 7);
         assert!(matches!(
             recovery.punch_timeout_action(peer, 7),
+            PunchTimeoutAction::Rotate
+        ));
+    }
+    #[tokio::test(start_paused = true)]
+    async fn passive_offers_do_not_extend_the_port_rotation_cooldown() {
+        let mut recovery = Recovery::default();
+        let peer = crate::identity::Identity::generate().node_id();
+        for generation in 1..=3 {
+            recovery.event(&peer_event(peer, generation, PeerLifecycle::Punching));
+            assert!(matches!(
+                recovery.punch_timeout_action(peer, generation),
+                PunchTimeoutAction::Rotate
+            ));
+        }
+        recovery.event(&peer_event(peer, 4, PeerLifecycle::Punching));
+        assert!(matches!(
+            recovery.punch_timeout_action(peer, 4),
+            PunchTimeoutAction::Exhausted
+        ));
+        for generation in 5..=9 {
+            time::advance(Duration::from_secs(10)).await;
+            recovery.event(&peer_event(peer, generation, PeerLifecycle::Punching));
+            assert!(recovery.waiting_to_resume(peer));
+            assert!(!recovery.rapid_timeout_available(peer));
+        }
+        time::advance(Duration::from_secs(10)).await;
+        recovery.event(&peer_event(peer, 10, PeerLifecycle::Punching));
+        assert!(!recovery.waiting_to_resume(peer));
+        assert!(matches!(
+            recovery.punch_timeout_action(peer, 10),
             PunchTimeoutAction::Rotate
         ));
     }

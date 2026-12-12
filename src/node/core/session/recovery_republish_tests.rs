@@ -396,3 +396,86 @@ async fn port_restricted_stale_primary_recovers_with_republished_socket_and_keep
         server.abort();
     }
 }
+
+#[tokio::test]
+async fn recovery_republishes_last_temporary_port_after_same_identity_reregistration() {
+    let (signal, server) = start_local_server().await;
+    let [remote, local] = {
+        let mut identities = [Identity::generate(), Identity::generate()];
+        identities.sort_by_key(|identity| identity.node_id());
+        identities
+    };
+    let remote_socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let remote_candidate = Candidate::host(remote_socket.local_addr().unwrap());
+    let mut remote_client =
+        SignalingClient::connect_with_events(&signal.to_string(), &remote, vec![remote_candidate])
+            .await
+            .unwrap();
+
+    let mut session_config = local_config(signal);
+    session_config.network.families = crate::net::NetworkFamilies::Ipv4Only;
+    let (local_handle, mut local_events) = spawn(local.clone(), session_config).unwrap();
+    wait_signal_online(&mut local_events).await;
+    local_handle.connect_peer(remote.node_id()).unwrap();
+
+    let mut ports = [0; 4];
+    for port in &mut ports {
+        let offer = remote_client
+            .wait_for_peer(local.node_id(), Duration::from_secs(10))
+            .await
+            .unwrap()
+            .expect("expected the primary lookup and three recovery rounds");
+        *port = offer.candidates[0].addr.port();
+    }
+    let [primary_port, _, _, last_port] = ports;
+    assert_ne!(primary_port, last_port);
+
+    drop(remote_client);
+    let mut remote_client =
+        SignalingClient::connect_with_events(&signal.to_string(), &remote, vec![remote_candidate])
+            .await
+            .unwrap();
+    let offer = remote_client
+        .resolve_peer(local.node_id(), Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert!(
+        offer
+            .candidates
+            .iter()
+            .all(|candidate| candidate.addr.port() == primary_port)
+    );
+
+    time::timeout(Duration::from_secs(16), async {
+        loop {
+            match remote_client
+                .wait_for_peer(local.node_id(), Duration::from_secs(2))
+                .await
+                .unwrap()
+            {
+                Some(offer) if offer.candidates[0].addr.port() == last_port => break,
+                Some(offer) => assert_eq!(offer.candidates[0].addr.port(), primary_port),
+                None => remote_client.request_lookup(local.node_id()).await.unwrap(),
+            }
+        }
+    })
+    .await
+    .expect("last temporary port republished");
+
+    let address = ("127.0.0.1", last_port);
+    assert!(std::net::UdpSocket::bind(address).is_err());
+    local_handle
+        .disconnect_peer(remote.node_id())
+        .await
+        .unwrap();
+    time::timeout(Duration::from_secs(5), async {
+        while std::net::UdpSocket::bind(address).is_err() {
+            time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("manual disconnect must release the retained socket");
+
+    local_handle.shutdown();
+    server.abort();
+}

@@ -119,27 +119,6 @@ impl AttemptProgress {
         previous != Err(ATTEMPT_SUPERSEDED)
     }
 
-    fn try_supersede(&self) -> bool {
-        match self.state.compare_exchange(
-            ATTEMPT_PROBING,
-            ATTEMPT_SUPERSEDED,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => true,
-            Err(ATTEMPT_PUNCH_RECEIVED) => self
-                .state
-                .compare_exchange(
-                    ATTEMPT_PUNCH_RECEIVED,
-                    ATTEMPT_SUPERSEDED,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_ok(),
-            Err(_) => false,
-        }
-    }
-
     fn try_retire_stalled_path(&self) -> bool {
         self.state
             .compare_exchange(
@@ -167,7 +146,7 @@ fn newer_offer_can_supersede(
             state,
             Some(PeerLifecycle::Punching | PeerLifecycle::Authenticating)
         )
-        && progress.try_supersede()
+        && progress.try_retire_stalled_path()
 }
 
 async fn wait_for_attempt_cancel(cancel: Option<&mut watch::Receiver<bool>>) {
@@ -1278,9 +1257,22 @@ struct RecoveryNetwork {
     route: NetworkRoute,
     network: DesktopNetwork,
     tasks: HashMap<AddressFamily, JoinSet<()>>,
+    last_published: Option<time::Instant>,
 }
 
 impl RecoveryNetwork {
+    fn republish_due(&self, local: NodeId, peer: NodeId) -> bool {
+        let interval = if should_initiate_quic(local, peer) {
+            Duration::from_secs(10)
+        } else {
+            Duration::from_secs(12)
+        };
+        !self.network.local_candidates.is_empty()
+            && self
+                .last_published
+                .is_none_or(|sent| sent.elapsed() >= interval)
+    }
+
     async fn retain_winner(&mut self, winner_family: Option<AddressFamily>) {
         let unused = self
             .tasks
@@ -3128,7 +3120,7 @@ async fn run_session<B>(
                             continue;
                         }
                         if let Some(client) = signal.as_ref() {
-                            if request_peer_lookup(client, peer, &recovery_networks)
+                            if request_peer_lookup(client, peer, &mut recovery_networks)
                                 .await
                                 .is_err()
                             {
@@ -3176,6 +3168,23 @@ async fn run_session<B>(
             }
             Wake::RapidRecoveryExhausted(peer) => {
                 punch_timeouts.remove(&peer);
+                if fresh_lookup_peers.contains(&peer)
+                    && (requested_peers.contains(&peer)
+                        || peer_connection_updates
+                            .get(&peer)
+                            .is_some_and(|updates| updates.receiver_count() > 0)
+                        || tunnel_rules.values().any(|rule| {
+                            rule.enabled && rule.auto_start && rule.peer_node_id == peer.to_hex()
+                        }))
+                {
+                    record_log(
+                        Some(peer),
+                        peers.generation(peer),
+                        LogLevel::Info,
+                        format_args!("快速换端口结束，保留当前端口并限频补发恢复候选"),
+                    );
+                    continue;
+                }
                 if let Some(attempt) = peer_attempts.get(&peer)
                     && !attempt.progress.try_retire_stalled_path()
                 {
@@ -3305,16 +3314,15 @@ async fn run_session<B>(
                 result,
             })) => {
                 let rapid_round = matches!(request, RotationRequest::RapidRound(_));
-                let (valid_request, started, replaces_inflight) = match request {
+                let (valid_request, started) = match request {
                     RotationRequest::Maintenance(id) | RotationRequest::RapidRound(id) => {
-                        let rapid = matches!(request, RotationRequest::RapidRound(_));
                         let valid = rotation_preparing
                             .get(&peer)
                             .is_some_and(|(preparing_id, _)| *preparing_id == id);
                         if valid {
                             rotation_preparing.remove(&peer);
                         }
-                        (valid && !fast_recoveries.contains_key(&peer), None, rapid)
+                        (valid && !fast_recoveries.contains_key(&peer), None)
                     }
                     RotationRequest::PathLoss(generation) => {
                         let started = fast_recoveries
@@ -3324,7 +3332,7 @@ async fn run_session<B>(
                         if started.is_some() {
                             fast_recoveries.remove(&peer);
                         }
-                        (started.is_some(), started, true)
+                        (started.is_some(), started)
                     }
                 };
                 if !valid_request {
@@ -3334,7 +3342,7 @@ async fn run_session<B>(
                     continue;
                 }
                 let prepared = match result {
-                    Ok(prepared) if replaces_inflight && prepared.local_candidates.is_empty() => {
+                    Ok(prepared) if prepared.local_candidates.is_empty() => {
                         prepared.close();
                         warn!(peer = %peer.short(), "恢复 UDP socket 没有可公布的候选");
                         continue;
@@ -3368,8 +3376,7 @@ async fn run_session<B>(
                     warn!(peer = %peer.short(), "peer recovery deferred at network resource limit");
                     continue;
                 }
-                if replaces_inflight
-                    && let Some(attempt) = peer_attempts.get(&peer)
+                if let Some(attempt) = peer_attempts.get(&peer)
                     && !attempt.progress.try_retire_stalled_path()
                 {
                     prepared.close();
@@ -3382,11 +3389,7 @@ async fn run_session<B>(
                 // The primary registration and every other peer retain their candidates,
                 // endpoints, authorization publishers and business streams.
                 if let Some(task) = peer_attempts.remove(&peer) {
-                    if replaces_inflight {
-                        task.cancel_and_wait().await;
-                    } else {
-                        task.abort();
-                    }
+                    task.cancel_and_wait().await;
                 }
                 pending_inbound.retain(|(id, _), _| *id != peer);
                 attempt_routes.retain(|(id, _), _| *id != peer);
@@ -3422,6 +3425,7 @@ async fn run_session<B>(
                         route,
                         network: prepared,
                         tasks: recovery_tasks,
+                        last_published: None,
                     },
                 );
                 let BeginPeerAttempt::Started(generation) = peers.begin_attempt(peer) else {
@@ -3444,7 +3448,7 @@ async fn run_session<B>(
                         .await;
                 }
                 if let Some(client) = signal.as_ref() {
-                    if request_peer_lookup(client, peer, &recovery_networks)
+                    if request_peer_lookup(client, peer, &mut recovery_networks)
                         .await
                         .is_err()
                     {
@@ -4351,7 +4355,7 @@ async fn run_session<B>(
                                 break;
                             };
                             if let Err(error) =
-                                request_peer_lookup(client, peer, &recovery_networks).await
+                                request_peer_lookup(client, peer, &mut recovery_networks).await
                             {
                                 warn!(%error, "发送待处理 lookup 失败");
                                 queued_lookups.push_front((peer, generation));
@@ -5300,11 +5304,16 @@ async fn run_session<B>(
                         wanted.insert(peer);
                     }
                 }
+                fresh_lookup_peers.retain(|peer| {
+                    wanted.contains(peer)
+                        || peers.state(*peer).is_some_and(PeerLifecycle::is_active)
+                });
                 for peer in wanted {
                     if manually_disconnected.contains(&peer)
                         || resource_policy.borrow().for_peer(peer).disabled
-                        || peers.state(peer).is_some_and(PeerLifecycle::is_active)
+                        || peers.state(peer).is_some_and(PeerLifecycle::is_connected)
                         || fast_recoveries.contains_key(&peer)
+                        || rotation_preparing.contains_key(&peer)
                         || (!credentials.contains_key(&peer)
                             && !trusted_devices.iter().any(|d| d.node_id == peer.to_hex())
                             && !credential_fallback)
@@ -5315,7 +5324,26 @@ async fn run_session<B>(
                     {
                         continue;
                     }
-                    if events.recovery.lock().unwrap().retry_due(peer) {
+                    let active = peers.state(peer).is_some_and(PeerLifecycle::is_active);
+                    if let Some(client) = signal.as_ref()
+                        && fresh_lookup_peers.contains(&peer)
+                        && let Some(entry) = recovery_networks.get(&peer)
+                        && events.recovery.lock().unwrap().waiting_to_resume(peer)
+                    {
+                        if !entry.republish_due(local_node, peer) {
+                            continue;
+                        }
+                        if !active {
+                            let _ = command_tx.try_send(SessionCommand::ConnectPeer(peer));
+                        } else if let Some(attempt) = peer_attempts.get(&peer)
+                            && peers.is_current(peer, attempt.generation)
+                            && attempt.progress.is_probing()
+                            && let Err(error) =
+                                request_peer_lookup(client, peer, &mut recovery_networks).await
+                        {
+                            warn!(peer = %peer.short(), %error, "补发恢复候选失败");
+                        }
+                    } else if !active && events.recovery.lock().unwrap().retry_due(peer) {
                         let _ = command_tx.try_send(SessionCommand::ConnectPeer(peer));
                     }
                 }
@@ -5386,6 +5414,7 @@ async fn run_session<B>(
                     let state = PeerLifecycle::Failed("目标离线或候选等待超时，请重试连接".into());
                     if peers.transition(peer, generation, state.clone()) {
                         fresh_lookup_peers.remove(&peer);
+                        events.recovery.lock().unwrap().reset_punch_recovery(peer);
                         for (id, rule) in &waiting_tunnels {
                             if rule.peer_node_id == peer.to_hex() {
                                 let _ = events
@@ -5581,13 +5610,14 @@ async fn run_session<B>(
 async fn request_peer_lookup(
     client: &SignalingClient,
     peer: NodeId,
-    recovery: &HashMap<NodeId, RecoveryNetwork>,
+    recovery: &mut HashMap<NodeId, RecoveryNetwork>,
 ) -> Result<()> {
-    match recovery.get(&peer) {
+    match recovery.get_mut(&peer) {
         Some(entry) if !entry.network.local_candidates.is_empty() => {
             let candidates = &entry.network.local_candidates;
             let result = client.request_recovery_lookup(peer, candidates).await;
             if result.is_ok() {
+                entry.last_published = Some(time::Instant::now());
                 let addresses = candidates
                     .iter()
                     .map(|candidate| candidate.addr)
