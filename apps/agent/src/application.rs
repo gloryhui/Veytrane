@@ -1,5 +1,6 @@
 use clap::Parser;
 use p2p_file::node::host::{agent, configuration};
+use p2p_file::transport::diagnostic::options::Options;
 use std::path::PathBuf;
 use veytrane_management::paths::AgentPaths;
 #[derive(Parser)]
@@ -26,16 +27,8 @@ struct Args {
     /// Disable the optional navigation adapter even if its config exists.
     #[arg(long)]
     no_navigation: bool,
-    /// Create a private, bounded UDP/PUNCH JSONL diagnostic file.
-    #[arg(long, value_name = "PATH")]
-    diagnostic_log: Option<PathBuf>,
-    /// Stop diagnostic writes after this many seconds (default: 90, maximum: 3600).
-    #[arg(
-        long,
-        value_name = "SECONDS",
-        requires = "diagnostic_log"
-    )]
-    diagnostic_seconds: Option<u64>,
+    #[command(flatten)]
+    diagnostic: Options,
 }
 #[tokio::main]
 pub(super) async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -78,12 +71,7 @@ pub(super) async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.initialize && !paths.config().try_exists()? {
         configuration::initialize(&paths)?;
     }
-    let _capture = p2p_file::transport::diagnostic::CaptureGuard;
-    if let Some(path) = args.diagnostic_log.as_deref() {
-        let seconds = args.diagnostic_seconds.unwrap_or(90);
-        p2p_file::transport::diagnostic::configure(path, seconds)?;
-        p2p_file::transport::diagnostic::startup(seconds);
-    }
+    let _capture = args.diagnostic.install()?;
     #[cfg(feature = "agent-web")]
     let navigation = if args.no_navigation {
         None

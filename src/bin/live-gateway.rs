@@ -1,6 +1,8 @@
 //! Isolated broadcaster gateway. MediaMTX remains an unmodified external process.
 use clap::Parser;
-use p2p_file::{net::NetworkFamilies, node::products::live};
+use p2p_file::{
+    net::NetworkFamilies, node::products::live, transport::diagnostic::options::Options,
+};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -20,6 +22,8 @@ struct Args {
     loopback_test: bool,
     #[arg(long, value_enum, default_value = "dual-stack")]
     ip_family: NetworkFamilies,
+    #[command(flatten)]
+    diagnostic: Options,
 }
 
 #[tokio::main]
@@ -38,6 +42,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         return Ok(());
     }
+    let _capture = args.diagnostic.install()?;
     live::run_gateway(&root, args.loopback_test, args.ip_family).await?;
     Ok(())
 }
@@ -55,14 +60,9 @@ mod tests {
             ("ipv4-only", NetworkFamilies::Ipv4Only),
             ("ipv6-only", NetworkFamilies::Ipv6Only),
         ] {
-            let args = Args::try_parse_from([
-                "live-gateway",
-                "--data-dir",
-                ".",
-                "--ip-family",
-                value,
-            ])
-            .unwrap();
+            let args =
+                Args::try_parse_from(["live-gateway", "--data-dir", ".", "--ip-family", value])
+                    .unwrap();
             assert_eq!(args.ip_family, expected, "{value}");
         }
     }

@@ -1,6 +1,8 @@
 //! Dedicated password-authorized Sub2API gateway, isolated from the user's node.
 use clap::Parser;
-use p2p_file::node::products::sub2api as restricted_sub2api;
+use p2p_file::{
+    node::products::sub2api as restricted_sub2api, transport::diagnostic::options::Options,
+};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -13,6 +15,8 @@ struct Args {
     init: bool,
     #[arg(long, default_value = "")]
     signal_server: String,
+    #[command(flatten)]
+    diagnostic: Options,
 }
 
 #[tokio::main]
@@ -29,6 +33,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("{id}");
         return Ok(());
     }
+    let _capture = args.diagnostic.install()?;
     restricted_sub2api::run_gateway(&args.data_dir).await?;
     Ok(())
 }

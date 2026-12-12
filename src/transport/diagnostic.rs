@@ -1,4 +1,5 @@
 pub(crate) mod history;
+pub mod options;
 use super::live_log::{Level, record};
 use crate::identity::NodeId;
 use crate::nat::punch::PunchToken;

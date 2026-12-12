@@ -1,6 +1,8 @@
 //! Recipient executable: one adjacent profile, no login and no MediaMTX dependency.
 use clap::Parser;
-use p2p_file::{net::NetworkFamilies, node::products::live};
+use p2p_file::{
+    net::NetworkFamilies, node::products::live, transport::diagnostic::options::Options,
+};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -19,6 +21,8 @@ struct Args {
     /// Separate local identity directory for isolated tests.
     #[arg(long)]
     data_dir: Option<PathBuf>,
+    #[command(flatten)]
+    diagnostic: Options,
 }
 
 #[tokio::main]
@@ -28,6 +32,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(path) => path,
         None => std::env::current_exe()?.with_file_name("live-viewer.json"),
     };
+    let _capture = args.diagnostic.install()?;
     live::run_viewer(
         &profile,
         args.data_dir.map(std::path::absolute).transpose()?,
