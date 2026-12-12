@@ -165,13 +165,16 @@ async fn direct_diagnostics_link_authorized_quic_to_a_failed_tcp_open() {
         {
             let entries = page["entries"].as_array().unwrap();
             for (stage, outcome) in [("dial", "ready"), ("transport", "direct")] {
-                assert!(entries.iter().any(|row| {
-                    row["connectionId"] == entry["connectionId"]
-                        && row["stage"] == stage
-                        && row["outcome"] == outcome
-                        && row["metrics"]["family"] == "ipv4"
-                        && row["metrics"]["elapsedMs"].is_number()
-                }), "missing {stage} timing: {page}");
+                assert!(
+                    entries.iter().any(|row| {
+                        row["connectionId"] == entry["connectionId"]
+                            && row["stage"] == stage
+                            && row["outcome"] == outcome
+                            && row["metrics"]["family"] == "ipv4"
+                            && row["metrics"]["elapsedMs"].is_number()
+                    }),
+                    "missing {stage} timing: {page}"
+                );
             }
             break entry.clone();
         }
@@ -189,12 +192,21 @@ async fn direct_diagnostics_link_authorized_quic_to_a_failed_tcp_open() {
     assert!(live["entries"].as_array().unwrap().iter().any(|entry| {
         entry["connectionId"] == connection_id && entry["peerKey"] == failure["peer"]
     }));
-    assert_eq!(client.ok(Api::StopDiagnostics {}).await["active"], false);
+    let report = client.ok(Api::StopDiagnostics {}).await;
+    assert_eq!(report["active"], false);
+    assert_eq!(report["reason"], "stopped");
+    assert_eq!(report["file"], capture["file"]);
+    assert_eq!(
+        client.ok(Api::DiagnosticHistory { before: None }).await["capture"],
+        report
+    );
     let path = client
         .root
         .join("diagnostics")
         .join(capture["file"].as_str().unwrap());
     let raw = fs::read_to_string(path).unwrap();
+    assert_eq!(report["bytes"], raw.len());
+    assert_eq!(report["records"], raw.lines().count());
     assert!(!raw.contains("missing-target") && !raw.contains("unpublished"));
     let events: Vec<Value> = raw
         .lines()
