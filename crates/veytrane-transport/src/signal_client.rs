@@ -11,6 +11,7 @@ use crate::signal_wire::{
     RECOVERY_PROTOCOL_VERSION, SHORT_ID_PROTOCOL_VERSION, SHORT_LOOKUP_UNAVAILABLE,
     SIGNAL_PROTOCOL_VERSION, SignalMessage, recovery_payload, register_payload,
 };
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
@@ -24,6 +25,138 @@ pub type SignalStream = Box<dyn SignalIo>;
 type SignalRead = ReadHalf<SignalStream>;
 #[doc(hidden)]
 pub type SignalWrite = WriteHalf<SignalStream>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SignalClientStage {
+    Dns,
+    Tcp,
+    TlsPreparation,
+    Tls,
+    Registration,
+    Heartbeat,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SignalClientStageResult {
+    Succeeded,
+    Failed,
+    TimedOut,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SignalClientEvent {
+    pub stage: SignalClientStage,
+    pub result: SignalClientStageResult,
+    pub elapsed: Duration,
+    pub os_code: Option<i32>,
+}
+
+#[derive(Clone)]
+pub struct SignalClientObserver {
+    callback: Arc<dyn Fn(SignalClientEvent) + Send + Sync>,
+}
+
+impl SignalClientObserver {
+    pub fn new(callback: impl Fn(SignalClientEvent) + Send + Sync + 'static) -> Self {
+        Self {
+            callback: Arc::new(callback),
+        }
+    }
+
+    fn emit(&self, event: SignalClientEvent) {
+        (self.callback)(event);
+    }
+}
+
+fn observe_signal_stage(
+    observer: Option<&SignalClientObserver>,
+    stage: SignalClientStage,
+    result: SignalClientStageResult,
+    elapsed: Duration,
+    os_code: Option<i32>,
+) {
+    if let Some(observer) = observer {
+        observer.emit(SignalClientEvent {
+            stage,
+            result,
+            elapsed,
+            os_code,
+        });
+    }
+}
+
+fn signal_error_os_code(error: &Error) -> Option<i32> {
+    match error {
+        Error::Io(error) => error.raw_os_error(),
+        _ => None,
+    }
+}
+
+enum ObservedStageError<Failure> {
+    Failed(Failure),
+    TimedOut,
+}
+
+async fn observe_result<Value, Failure, FutureType>(
+    observer: Option<&SignalClientObserver>,
+    stage: SignalClientStage,
+    started: tokio::time::Instant,
+    deadline: Option<tokio::time::Instant>,
+    future: FutureType,
+    os_code: impl FnOnce(&Failure) -> Option<i32>,
+) -> std::result::Result<Value, ObservedStageError<Failure>>
+where
+    FutureType: std::future::Future<Output = std::result::Result<Value, Failure>>,
+{
+    let outcome = match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline, future).await,
+        None => Ok(future.await),
+    };
+    let elapsed = started.elapsed();
+    match outcome {
+        Ok(Ok(value)) => {
+            observe_signal_stage(
+                observer,
+                stage,
+                SignalClientStageResult::Succeeded,
+                elapsed,
+                None,
+            );
+            Ok(value)
+        }
+        Ok(Err(error)) => {
+            observe_signal_stage(
+                observer,
+                stage,
+                SignalClientStageResult::Failed,
+                elapsed,
+                os_code(&error),
+            );
+            Err(ObservedStageError::Failed(error))
+        }
+        Err(_) => {
+            observe_signal_stage(
+                observer,
+                stage,
+                SignalClientStageResult::TimedOut,
+                elapsed,
+                None,
+            );
+            Err(ObservedStageError::TimedOut)
+        }
+    }
+}
+
+struct ConnectOptions<'value> {
+    server: &'value str,
+    identity: &'value Identity,
+    candidates: Vec<Candidate>,
+    heartbeat_interval: Option<Duration>,
+    forward_pongs: bool,
+    protocol_version: u32,
+    tls: Option<&'value SignalTlsClient>,
+    observer: Option<SignalClientObserver>,
+}
 
 /// 信令服务器给一对节点牵线后发下来的东西。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -134,6 +267,25 @@ impl SignalingClient {
         )
         .await
     }
+    pub async fn connect_desktop_with_tls_and_observer(
+        server: &str,
+        identity: &Identity,
+        candidates: Vec<Candidate>,
+        tls: Option<&SignalTlsClient>,
+        observer: Option<SignalClientObserver>,
+    ) -> Result<Self> {
+        Self::connect_with_options_and_observer(ConnectOptions {
+            server,
+            identity,
+            candidates,
+            heartbeat_interval: Some(DEFAULT_HEARTBEAT_INTERVAL),
+            forward_pongs: true,
+            protocol_version: RECOVERY_PROTOCOL_VERSION,
+            tls,
+            observer,
+        })
+        .await
+    }
     /// 连上信令服务器，通过 challenge-response 认证完成登记，并启动自动心跳。
     pub async fn connect(
         server: &str,
@@ -218,6 +370,30 @@ impl SignalingClient {
         protocol_version: u32,
         tls: Option<&SignalTlsClient>,
     ) -> Result<Self> {
+        Self::connect_with_options_and_observer(ConnectOptions {
+            server,
+            identity,
+            candidates,
+            heartbeat_interval,
+            forward_pongs,
+            protocol_version,
+            tls,
+            observer: None,
+        })
+        .await
+    }
+
+    async fn connect_with_options_and_observer(options: ConnectOptions<'_>) -> Result<Self> {
+        let ConnectOptions {
+            server,
+            identity,
+            candidates,
+            heartbeat_interval,
+            forward_pongs,
+            protocol_version,
+            tls,
+            observer,
+        } = options;
         // 服务端也会拦，但客户端自己收一下，避免明知超限还去发一个大包。
         let mut candidates = candidates;
         if candidates.len() > MAX_CANDIDATES {
@@ -233,32 +409,109 @@ impl SignalingClient {
         let tls = if let Some(options) = tls {
             let options = options.clone();
             let server = server.to_owned();
-            Some(
-                tokio::task::spawn_blocking(move || options.prepare(&server))
-                    .await
-                    .map_err(|_| Error::Discovery("信令 TLS 配置载入失败".into()))??,
+            let prepare_started = tokio::time::Instant::now();
+            let prepared = observe_result(
+                observer.as_ref(),
+                SignalClientStage::TlsPreparation,
+                prepare_started,
+                None,
+                async move {
+                    tokio::task::spawn_blocking(move || options.prepare(&server))
+                        .await
+                        .map_err(|_| Error::Discovery("信令 TLS 配置载入失败".into()))?
+                },
+                signal_error_os_code,
             )
+            .await;
+            match prepared {
+                Ok(prepared) => Some(prepared),
+                Err(ObservedStageError::Failed(error)) => return Err(error),
+                Err(ObservedStageError::TimedOut) => {
+                    return Err(Error::Discovery("信令 TLS 配置载入失败".into()));
+                }
+            }
         } else {
             None
         };
 
-        let stream = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(server))
-            .await
-            .map_err(|_| Error::Discovery(format!("连接信令服务器 {server} 超时")))?
-            .map_err(|err| Error::Discovery(format!("连接信令服务器 {server} 失败: {err}")))?;
+        let connect_started = tokio::time::Instant::now();
+        let connect_deadline = connect_started + Duration::from_secs(10);
+        let dns_started = tokio::time::Instant::now();
+        let addresses = match observe_result(
+            observer.as_ref(),
+            SignalClientStage::Dns,
+            dns_started,
+            Some(connect_deadline),
+            async move {
+                let addresses = tokio::net::lookup_host(server).await?.collect::<Vec<_>>();
+                if addresses.is_empty() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "could not resolve to any address",
+                    ));
+                }
+                Ok(addresses)
+            },
+            |error| error.raw_os_error(),
+        )
+        .await
+        {
+            Ok(addresses) => addresses,
+            Err(ObservedStageError::Failed(error)) => {
+                return Err(Error::Discovery(format!(
+                    "连接信令服务器 {server} 失败: {error}"
+                )));
+            }
+            Err(ObservedStageError::TimedOut) => {
+                return Err(Error::Discovery(format!("连接信令服务器 {server} 超时")));
+            }
+        };
+        let tcp_started = tokio::time::Instant::now();
+        let stream = match observe_result(
+            observer.as_ref(),
+            SignalClientStage::Tcp,
+            tcp_started,
+            Some(connect_deadline),
+            TcpStream::connect(&addresses[..]),
+            |error| error.raw_os_error(),
+        )
+        .await
+        {
+            Ok(stream) => stream,
+            Err(ObservedStageError::Failed(error)) => {
+                return Err(Error::Discovery(format!(
+                    "连接信令服务器 {server} 失败: {error}"
+                )));
+            }
+            Err(ObservedStageError::TimedOut) => {
+                return Err(Error::Discovery(format!("连接信令服务器 {server} 超时")));
+            }
+        };
         let _ = stream.set_nodelay(true);
 
         let stream: SignalStream = if let Some((connector, name)) = tls {
-            Box::new(
-                tokio::time::timeout(Duration::from_secs(10), connector.connect(name, stream))
-                    .await
-                    .map_err(|_| Error::Discovery("信令 TLS 握手超时；未降级为明文".into()))?
-                    .map_err(|error| {
-                        Error::Discovery(format!(
-                            "信令 TLS 握手或证书/主机名校验失败；未降级为明文：{error}"
-                        ))
-                    })?,
+            let tls_started = tokio::time::Instant::now();
+            let tls_deadline = tls_started + Duration::from_secs(10);
+            match observe_result(
+                observer.as_ref(),
+                SignalClientStage::Tls,
+                tls_started,
+                Some(tls_deadline),
+                connector.connect(name, stream),
+                |error| error.raw_os_error(),
             )
+            .await
+            {
+                Ok(stream) => Box::new(stream),
+                Err(ObservedStageError::Failed(error)) => {
+                    return Err(Error::Discovery(format!(
+                        "信令 TLS 握手或证书/主机名校验失败；未降级为明文：{error}"
+                    )));
+                }
+                Err(ObservedStageError::TimedOut) => {
+                    return Err(Error::Discovery("信令 TLS 握手超时；未降级为明文".into()));
+                }
+            }
         } else {
             Box::new(stream)
         };
@@ -268,8 +521,13 @@ impl SignalingClient {
 
         // 整个注册交换（Hello → Challenge → Register → Registered）都要在
         // 超时内完成，避免服务器不回包时客户端无限等待。
-        let (short_id, challenge) = tokio::time::timeout(
-            Duration::from_secs(10),
+        let registration_started = tokio::time::Instant::now();
+        let registration_deadline = registration_started + Duration::from_secs(10);
+        let registration = observe_result(
+            observer.as_ref(),
+            SignalClientStage::Registration,
+            registration_started,
+            Some(registration_deadline),
             register_session(
                 &mut reader,
                 &mut write_half,
@@ -277,9 +535,18 @@ impl SignalingClient {
                 candidates,
                 protocol_version,
             ),
+            signal_error_os_code,
         )
-        .await
-        .map_err(|_| Error::Discovery(format!("连接信令服务器 {server} 注册超时")))??;
+        .await;
+        let (short_id, challenge) = match registration {
+            Ok(value) => value,
+            Err(ObservedStageError::Failed(error)) => return Err(error),
+            Err(ObservedStageError::TimedOut) => {
+                return Err(Error::Discovery(format!(
+                    "连接信令服务器 {server} 注册超时"
+                )));
+            }
+        };
 
         tracing::debug!(
             %server,
@@ -291,7 +558,12 @@ impl SignalingClient {
         let (outgoing, outbox) = mpsc::channel::<SignalMessage>(OUTBOX_CAPACITY);
         let (events_tx, events) = mpsc::channel::<SignalMessage>(CLIENT_EVENT_CAPACITY);
 
-        let writer = tokio::spawn(client_writer_loop(write_half, outbox, heartbeat_interval));
+        let writer = tokio::spawn(client_writer_loop(
+            write_half,
+            outbox,
+            heartbeat_interval,
+            observer,
+        ));
         let reader_task = tokio::spawn(client_reader_loop(reader, events_tx, forward_pongs));
 
         Ok(Self {
@@ -506,6 +778,7 @@ async fn client_writer_loop(
     mut writer: SignalWrite,
     mut outgoing: mpsc::Receiver<SignalMessage>,
     heartbeat_interval: Option<Duration>,
+    observer: Option<SignalClientObserver>,
 ) {
     let mut heartbeat = heartbeat_interval.map(|period| {
         let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
@@ -515,9 +788,9 @@ async fn client_writer_loop(
     });
 
     loop {
-        let message = tokio::select! {
+        let (message, heartbeat_started) = tokio::select! {
             maybe = outgoing.recv() => match maybe {
-                Some(message) => message,
+                Some(message) => (message, None),
                 // 所有发送端都没了（客户端被 drop）。
                 None => break,
             },
@@ -528,12 +801,21 @@ async fn client_writer_loop(
                     }
                     None => std::future::pending::<()>().await,
                 }
-            } => SignalMessage::Ping,
+            } => (SignalMessage::Ping, Some(tokio::time::Instant::now())),
         };
 
         let payload = match message.encode() {
             Ok(payload) => payload,
             Err(err) => {
+                if let Some(started) = heartbeat_started {
+                    observe_signal_stage(
+                        observer.as_ref(),
+                        SignalClientStage::Heartbeat,
+                        SignalClientStageResult::Failed,
+                        started.elapsed(),
+                        None,
+                    );
+                }
                 tracing::warn!(error = %err, "信令消息编码失败");
                 continue;
             }
@@ -546,10 +828,28 @@ async fn client_writer_loop(
         {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
+                if let Some(started) = heartbeat_started {
+                    observe_signal_stage(
+                        observer.as_ref(),
+                        SignalClientStage::Heartbeat,
+                        SignalClientStageResult::Failed,
+                        started.elapsed(),
+                        signal_error_os_code(&err),
+                    );
+                }
                 tracing::debug!(error = %err, "信令写失败，连接已结束");
                 return;
             }
             Err(_) => {
+                if let Some(started) = heartbeat_started {
+                    observe_signal_stage(
+                        observer.as_ref(),
+                        SignalClientStage::Heartbeat,
+                        SignalClientStageResult::TimedOut,
+                        started.elapsed(),
+                        None,
+                    );
+                }
                 tracing::warn!("信令写超时，连接已结束");
                 return;
             }
@@ -681,5 +981,47 @@ impl std::fmt::Debug for SignalingClient {
             .field("server", &self.server)
             .field("node_id", &self.node_id)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod observer_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn local_refused_connection_reports_tcp_failure_with_os_code() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&events);
+        let observer = SignalClientObserver::new(move |event| {
+            captured.lock().unwrap().push(event);
+        });
+        let server = address.to_string();
+        let identity = Identity::generate();
+        let result = SignalingClient::connect_desktop_with_tls_and_observer(
+            &server,
+            &identity,
+            Vec::new(),
+            None,
+            Some(observer),
+        )
+        .await;
+        assert!(result.is_err());
+        let events = events.lock().unwrap();
+        assert!(events.iter().any(|event| {
+            event.stage == SignalClientStage::Dns
+                && event.result == SignalClientStageResult::Succeeded
+        }));
+        let failure = events
+            .iter()
+            .find(|event| {
+                event.stage == SignalClientStage::Tcp
+                    && event.result == SignalClientStageResult::Failed
+            })
+            .expect("local TCP failure event");
+        assert!(failure.os_code.is_some());
     }
 }
