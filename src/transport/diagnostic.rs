@@ -386,33 +386,6 @@ pub(crate) fn socket_error(operation: &'static str, error: &io::Error, packet_lo
     );
 }
 
-pub(crate) fn network_event(
-    peer: Option<NodeId>,
-    stage: &'static str,
-    outcome: &'static str,
-    elapsed: Duration,
-    os_error: Option<i32>,
-) {
-    let stage = match stage {
-        "udp_bind" => Stage::UdpBind,
-        "stun_dns" => Stage::StunDns,
-        "stun_probe" => Stage::StunProbe,
-        "candidates" => Stage::Candidates,
-        _ => Stage::Network,
-    };
-    let outcome = match outcome {
-        "ready" => Outcome::Ready,
-        "timeout" => Outcome::Timeout,
-        "unavailable" => Outcome::Unavailable,
-        _ => Outcome::Failed,
-    };
-    note(peer, None, stage, outcome, Metrics {
-        elapsed_ms: Some(elapsed.as_millis() as u64),
-        os_error,
-        ..Default::default()
-    });
-}
-
 pub fn punch_send_ok(local: Option<SocketAddr>, token: &PunchToken, target: SocketAddr) {
     if !enabled() {
         return;
