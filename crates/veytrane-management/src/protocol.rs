@@ -127,6 +127,13 @@ pub enum Command {
         expected_revision: u64,
         password: String,
     },
+    DiagnosticHistory {
+        before: Option<u64>,
+    },
+    StartDiagnostics {
+        seconds: u64,
+    },
+    StopDiagnostics {},
     Stop,
     #[serde(untagged)]
     File(FileRequest),
@@ -150,6 +157,7 @@ impl Command {
                 | Self::Events { .. }
                 | Self::ConnectionLogs { .. }
                 | Self::Services { .. }
+                | Self::DiagnosticHistory { .. }
         ) || matches!(self, Self::File(request) if request.method() == "task_location")
     }
 }
@@ -317,5 +325,28 @@ mod tests {
         .unwrap();
         assert!(location.is_query());
         assert!(Command::file(&json!({"method": "status"})).is_err());
+    }
+
+    #[test]
+    fn diagnostic_commands_keep_their_wire_shape_and_query_classification() {
+        for (command, is_query) in [
+            (
+                json!({"method": "diagnostic_history", "before": null}),
+                true,
+            ),
+            (json!({"method": "diagnostic_history", "before": 5}), true),
+            (json!({"method": "start_diagnostics", "seconds": 30}), false),
+            (json!({"method": "stop_diagnostics"}), false),
+        ] {
+            let parsed: Command = serde_json::from_value(command.clone()).unwrap();
+            assert_eq!(parsed.is_query(), is_query);
+            assert_eq!(serde_json::to_value(&parsed).unwrap(), command);
+        }
+        for command in [
+            json!({"method": "start_diagnostics", "seconds": 30, "output": "/tmp/trace"}),
+            json!({"method": "stop_diagnostics", "seconds": 30}),
+        ] {
+            assert!(serde_json::from_value::<Command>(command).is_err());
+        }
     }
 }

@@ -1,8 +1,8 @@
-use super::live_log::{Level, record};
 pub(crate) mod history;
-use history::{Metrics, Outcome, Stage, note};
+use super::live_log::{Level, record};
 use crate::identity::NodeId;
 use crate::nat::punch::PunchToken;
+use history::{Metrics, Outcome, Stage, note};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions},
@@ -57,6 +57,8 @@ struct Capture {
     writer: JoinHandle<()>,
     deadline: Instant,
     dropped: Arc<AtomicU64>,
+    #[cfg(feature = "agent-base")]
+    managed_file: Option<String>,
 }
 
 impl Capture {
@@ -92,6 +94,8 @@ impl Capture {
             writer,
             deadline,
             dropped,
+            #[cfg(feature = "agent-base")]
+            managed_file: None,
         })
     }
 
@@ -129,6 +133,13 @@ impl Drop for CaptureGuard {
 /// Existing paths are rejected so a symlink, reparse point or loosely protected
 /// file cannot be reused accidentally.
 pub fn configure(path: &Path, seconds: u64) -> io::Result<()> {
+    let _control = CONTROL
+        .lock()
+        .map_err(|_| io::Error::other("diagnostic log state is unavailable"))?;
+    configure_locked(path, seconds)
+}
+
+fn configure_locked(path: &Path, seconds: u64) -> io::Result<()> {
     if !path.is_absolute() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -148,9 +159,6 @@ pub fn configure(path: &Path, seconds: u64) -> io::Result<()> {
         )
     })?;
     validate_directory_chain(parent)?;
-    let _control = CONTROL
-        .lock()
-        .map_err(|_| io::Error::other("diagnostic log state is unavailable"))?;
     if enabled() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -173,6 +181,52 @@ pub fn configure(path: &Path, seconds: u64) -> io::Result<()> {
         previous.finish();
     }
     Ok(())
+}
+
+#[cfg(feature = "agent-base")]
+pub(crate) fn capture_status() -> serde_json::Value {
+    let slot = CAPTURE.lock().unwrap_or_else(|error| error.into_inner());
+    let Some(capture) = slot.as_ref() else {
+        return serde_json::json!({"active": false, "remainingSeconds": 0, "dropped": 0});
+    };
+    let active = capture.active();
+    let remaining = capture.deadline.saturating_duration_since(Instant::now());
+    serde_json::json!({
+        "active": active,
+        "file": capture.managed_file,
+        "remainingSeconds": if active { remaining.as_millis().div_ceil(1000) } else { 0 },
+        "dropped": capture.dropped.load(Ordering::Relaxed)
+    })
+}
+
+#[cfg(feature = "agent-base")]
+pub(crate) fn start_managed(root: &Path, seconds: u64) -> Result<serde_json::Value, String> {
+    let _control = CONTROL.lock().map_err(|_| "诊断状态不可用")?;
+    if !(1..=MAX_SECONDS).contains(&seconds) {
+        return Err("诊断时长必须在 1 到 3600 秒之间".into());
+    }
+    if enabled() {
+        return Err("正在采集网络诊断".into());
+    }
+    let directory = history::directory(root).map_err(|_| "私有诊断目录不可用")?;
+    let mut files = 0;
+    for entry in std::fs::read_dir(&directory).map_err(|_| "无法读取私有诊断目录")? {
+        let name = entry.map_err(|_| "无法读取诊断文件名")?.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("capture-") && name.ends_with(".jsonl") {
+            files += 1;
+            if files >= 8 {
+                return Err("已有 8 份详细诊断，请先移走 diagnostics 目录中的旧采集文件".into());
+            }
+        }
+    }
+    let name = format!("capture-{}-{:08x}.jsonl", timestamp_ms(), rand::random::<u32>());
+    configure_locked(&directory.join(&name), seconds).map_err(|_| "无法创建私有诊断文件")?;
+    if let Some(capture) = CAPTURE.lock().map_err(|_| "诊断状态不可用")?.as_mut() {
+        capture.managed_file = Some(name);
+    }
+    startup(seconds);
+    Ok(capture_status())
 }
 
 fn validate_directory_chain(path: &Path) -> io::Result<()> {
@@ -296,9 +350,20 @@ pub(crate) fn socket_error(operation: &'static str, error: &io::Error, packet_lo
     note(
         None,
         None,
-        if operation.starts_with("send") { Stage::UdpSend } else { Stage::UdpReceive },
-        if packet_loss { Outcome::PacketLoss } else { Outcome::Failed },
-        Metrics { os_error: error.raw_os_error(), ..Default::default() },
+        if operation.starts_with("send") {
+            Stage::UdpSend
+        } else {
+            Stage::UdpReceive
+        },
+        if packet_loss {
+            Outcome::PacketLoss
+        } else {
+            Outcome::Failed
+        },
+        Metrics {
+            os_error: error.raw_os_error(),
+            ..Default::default()
+        },
     );
     record(
         None,
@@ -669,6 +734,37 @@ mod tests {
             .collect();
         assert_eq!(entries[0]["dropped"], 3);
         assert_eq!(entries[1]["event"], "ready");
+    }
+
+    #[cfg(feature = "agent-base")]
+    #[test]
+    fn managed_capture_has_a_private_fixed_location_and_stops_without_restarting() {
+        let scope = TestScope::new("managed");
+        let _guard = CaptureGuard;
+        assert!(start_managed(&scope.root, 0).is_err());
+        assert!(start_managed(&scope.root, MAX_SECONDS + 1).is_err());
+        let status = start_managed(&scope.root, 30).unwrap();
+        assert_eq!(status["active"], true);
+        assert!(start_managed(&scope.root, 30).is_err());
+        let name = status["file"].as_str().unwrap();
+        assert!(name.starts_with("capture-") && name.ends_with(".jsonl"));
+        assert_eq!(Path::new(name).components().count(), 1);
+        stop();
+        assert_eq!(capture_status()["active"], false);
+        let path = scope.path("diagnostics").join(name);
+        let lines = std::fs::read_to_string(&path).unwrap();
+        assert!(lines.contains("\"diagnostic_start\""));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        for index in 1..8 {
+            let path = scope.path(&format!("diagnostics/capture-{index}.jsonl"));
+            open_new_private(&path).unwrap();
+        }
+        assert!(start_managed(&scope.root, 30).is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), lines);
     }
 
     #[test]

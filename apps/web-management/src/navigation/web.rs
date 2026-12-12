@@ -301,6 +301,9 @@ async fn api(
         "catalog" => manager.catalog(body["peer"].as_str().unwrap_or("")).await,
         "preview" => manager.preview(&body).await,
         "diagnose" => manager.diagnose(body["rule"].as_str().unwrap_or("")).await,
+        "diagnostic_history" => manager.diagnostic_history(&body).await,
+        "start_diagnostics" => manager.start_diagnostics(&body).await,
+        "stop_diagnostics" => manager.stop_diagnostics(&body).await,
         "apply" | "start" | "stop" | "restart_forward" | "reconnect" | "restart_agent" => {
             manager.mutate(&action, &body).await
         }
@@ -321,8 +324,8 @@ mod tests {
     };
     use tower::ServiceExt;
 
-    struct ReadOnly;
-    impl Backend for ReadOnly {
+    struct FixtureBackend;
+    impl Backend for FixtureBackend {
         fn call<'a>(
             &'a self,
             command: Value,
@@ -349,6 +352,7 @@ mod tests {
                             "level":"info","message":"信令已上线"}]}),
                         )
                     }
+                    "diagnostic_history" | "start_diagnostics" | "stop_diagnostics" => Ok(command),
                     _ => panic!("HTTP read-only test attempted a mutation"),
                 }
             })
@@ -383,7 +387,7 @@ mod tests {
         let page = root.join("navigation.html");
         let config = json!({"page":page,"state_dir":root.join("control"),"platform":"linux","local_name":"Fixture","remote":null,"peers":{}});
         ensure_page(&config, &host).unwrap();
-        let manager = Manager::new(config, host.clone(), Arc::new(ReadOnly)).unwrap();
+        let manager = Manager::new(config, host.clone(), Arc::new(FixtureBackend)).unwrap();
         let state = Gateway {
             manager: Arc::new(Mutex::new(manager)),
             page,
@@ -406,6 +410,15 @@ mod tests {
             .extensions_mut()
             .insert(ConnectInfo(address.parse::<SocketAddr>().unwrap()));
         request
+    }
+    fn navigation_post(action: &str, token: &str, body: &str) -> Request<Body> {
+        request(Method::POST, &format!("/api/navigation/{action}"))
+            .header("x-navigation-client", "1")
+            .header("origin", "http://127.0.0.1:3001")
+            .header("x-navigation-token", token)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_owned()))
+            .unwrap()
     }
     #[tokio::test]
     async fn navigation_page_and_legacy_urls_are_served_by_rust() {
@@ -547,6 +560,111 @@ mod tests {
                 assert_eq!(value["result"]["cursor"], 4);
                 assert_eq!(value["result"]["entries"][0]["message"], "信令已上线");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn navigation_diagnostics_require_local_token() {
+        let (_fixture, app) = fixture();
+        for action in [
+            "diagnostic_history",
+            "start_diagnostics",
+            "stop_diagnostics",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(connect(
+                    navigation_post(action, "invalid", "{}"),
+                    "127.0.0.1:1",
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+    }
+
+    #[tokio::test]
+    async fn navigation_diagnostics_validate_fields_and_forward_local_commands() {
+        let (_fixture, app) = fixture();
+        for (action, body, expected) in [
+            (
+                "diagnostic_history",
+                "{}",
+                json!({"method":"diagnostic_history","before":null}),
+            ),
+            (
+                "diagnostic_history",
+                r#"{"before":1}"#,
+                json!({"method":"diagnostic_history","before":1}),
+            ),
+            (
+                "diagnostic_history",
+                r#"{"before":9007199254740991}"#,
+                json!({"method":"diagnostic_history","before":9007199254740991u64}),
+            ),
+            (
+                "start_diagnostics",
+                r#"{"seconds":1}"#,
+                json!({"method":"start_diagnostics","seconds":1}),
+            ),
+            (
+                "start_diagnostics",
+                r#"{"seconds":3600}"#,
+                json!({"method":"start_diagnostics","seconds":3600}),
+            ),
+            (
+                "stop_diagnostics",
+                "{}",
+                json!({"method":"stop_diagnostics"}),
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(connect(
+                    navigation_post(action, "fixture-secret", body),
+                    "127.0.0.1:1",
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{action} {body}");
+            let value: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap())
+                    .unwrap();
+            assert_eq!(value["result"], expected);
+        }
+        for (action, body) in [
+            ("diagnostic_history", r#"{"before":0}"#),
+            ("diagnostic_history", r#"{"before":-1}"#),
+            ("diagnostic_history", r#"{"before":9007199254740992}"#),
+            ("diagnostic_history", r#"{"before":"1"}"#),
+            (
+                "diagnostic_history",
+                r#"{"before":1,"output":"/tmp/trace"}"#,
+            ),
+            ("start_diagnostics", r#"{"seconds":0}"#),
+            ("start_diagnostics", r#"{"seconds":3601}"#),
+            ("start_diagnostics", r#"{"seconds":1.5}"#),
+            ("start_diagnostics", r#"{"seconds":"30"}"#),
+            (
+                "start_diagnostics",
+                r#"{"seconds":30,"output":"/tmp/trace"}"#,
+            ),
+            ("stop_diagnostics", r#"{"seconds":30}"#),
+            ("stop_diagnostics", r#"{"output":"/tmp/trace"}"#),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(connect(
+                    navigation_post(action, "fixture-secret", body),
+                    "127.0.0.1:1",
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "{action} {body}"
+            );
         }
     }
 

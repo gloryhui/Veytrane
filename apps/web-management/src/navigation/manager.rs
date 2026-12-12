@@ -22,6 +22,7 @@ const DATA_CLOSE: &str = "</script>";
 const PLAN_TTL: Duration = Duration::from_secs(600);
 const MAX_PLANS: usize = 32;
 const MAX_RECEIPTS: usize = 300;
+const MAX_JAVASCRIPT_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
 #[derive(Clone)]
 struct Plan {
@@ -962,6 +963,46 @@ impl Manager {
         .await
     }
 
+    pub async fn diagnostic_history(&self, body: &Value) -> Result<Value> {
+        let fields = diagnostic_fields(body, &["before"])?;
+        let before = fields
+            .get("before")
+            .map(|value| {
+                value
+                    .as_u64()
+                    .filter(|cursor| (1..=MAX_JAVASCRIPT_SAFE_INTEGER).contains(cursor))
+                    .ok_or_else(|| Problem::new("诊断历史游标无效。"))
+            })
+            .transpose()?;
+        self.backend_call(
+            json!({"method":"diagnostic_history","before":before}),
+            false,
+            None,
+        )
+        .await
+    }
+
+    pub async fn start_diagnostics(&self, body: &Value) -> Result<Value> {
+        let fields = diagnostic_fields(body, &["seconds"])?;
+        let seconds = fields
+            .get("seconds")
+            .and_then(Value::as_u64)
+            .filter(|seconds| (1..=3600).contains(seconds))
+            .ok_or_else(|| Problem::new("诊断时长必须是 1 到 3600 秒的整数。"))?;
+        self.backend_call(
+            json!({"method":"start_diagnostics","seconds":seconds}),
+            false,
+            None,
+        )
+        .await
+    }
+
+    pub async fn stop_diagnostics(&self, body: &Value) -> Result<Value> {
+        diagnostic_fields(body, &[])?;
+        self.backend_call(json!({"method":"stop_diagnostics"}), false, None)
+            .await
+    }
+
     async fn backend_call(
         &self,
         command: Value,
@@ -1713,6 +1754,22 @@ impl Manager {
             })
             .collect()
     }
+}
+
+fn diagnostic_fields<'value>(
+    body: &'value Value,
+    allowed: &[&str],
+) -> Result<&'value Map<String, Value>> {
+    let fields = body
+        .as_object()
+        .ok_or_else(|| Problem::new("请求字段无效，请重新读取配置。"))?;
+    if fields
+        .keys()
+        .any(|field| !allowed.contains(&field.as_str()))
+    {
+        return Err(Problem::new("诊断请求包含不支持的字段。"));
+    }
+    Ok(fields)
 }
 
 trait ProblemExt {

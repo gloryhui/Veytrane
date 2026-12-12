@@ -28,7 +28,9 @@ struct Entry {
     id: u64,
     timestamp_ms: u64,
     peer: Option<String>,
+    peer_key: Option<u64>,
     generation: Option<u64>,
+    connection_id: Option<u64>,
     level: Level,
     message: String,
 }
@@ -68,7 +70,11 @@ impl Journal {
                 .unwrap_or_default()
                 .as_millis() as u64,
             peer: peer.map(|id| id.to_hex()),
+            peer_key: peer.map(super::diagnostic::history::peer_key),
             generation,
+            connection_id: peer.zip(generation).map(|(peer, generation)| {
+                super::diagnostic::history::connection_id(peer, generation)
+            }),
             level,
             message: text.to_string().chars().take(768).collect(),
         });

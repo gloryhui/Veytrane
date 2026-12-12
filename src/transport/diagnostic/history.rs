@@ -150,7 +150,9 @@ impl Entry {
             timestamp_ms: timestamp_ms() as u64,
             peer: peer.map(peer_key),
             generation,
-            connection_id: peer.zip(generation).map(|(peer, generation)| connection_id(peer, generation)),
+            connection_id: peer
+                .zip(generation)
+                .map(|(peer, generation)| connection_id(peer, generation)),
             stage,
             outcome,
             metrics,
@@ -167,7 +169,9 @@ pub(crate) fn note(
 ) {
     if let Ok(slot) = WRITER.lock()
         && let Some(sender) = slot.as_ref()
-        && sender.try_send(Entry::new(peer, generation, stage, outcome, metrics)).is_err()
+        && sender
+            .try_send(Entry::new(peer, generation, stage, outcome, metrics))
+            .is_err()
     {
         DROPPED.fetch_add(1, Ordering::Relaxed);
     }
@@ -182,13 +186,18 @@ struct Segment {
 
 impl Segment {
     fn empty() -> Self {
-        Self { schema: SCHEMA, entries: Vec::new() }
+        Self {
+            schema: SCHEMA,
+            entries: Vec::new(),
+        }
     }
 
     fn rotate(&self, entry: &Entry) -> bool {
-        self.entries.len() >= ROWS || self.entries.first().is_some_and(|first| {
-            first.timestamp_ms / DAY_MS != entry.timestamp_ms / DAY_MS
-        })
+        self.entries.len() >= ROWS
+            || self
+                .entries
+                .first()
+                .is_some_and(|first| first.timestamp_ms / DAY_MS != entry.timestamp_ms / DAY_MS)
     }
 
     fn last_id(&self) -> u64 {
@@ -202,15 +211,22 @@ fn slot_path(directory: &Path, index: usize) -> PathBuf {
 
 fn read_segment(path: &Path) -> io::Result<Segment> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) if crate::storage::atomic::regular_file(&metadata) && metadata.len() <= MAX_FILE => {}
+        Ok(metadata)
+            if crate::storage::atomic::regular_file(&metadata) && metadata.len() <= MAX_FILE => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Segment::empty()),
         _ => return Err(io::Error::other("诊断历史文件不可用")),
     }
     let segment: Segment = serde_json::from_slice(&fs::read(path)?)?;
     if segment.schema != SCHEMA
         || segment.entries.len() > ROWS
-        || segment.entries.iter().any(|entry| entry.id == 0 || entry.id >= MAX_ID)
-        || !segment.entries.windows(2).all(|pair| pair[0].id < pair[1].id)
+        || segment
+            .entries
+            .iter()
+            .any(|entry| entry.id == 0 || entry.id >= MAX_ID)
+        || !segment
+            .entries
+            .windows(2)
+            .all(|pair| pair[0].id < pair[1].id)
     {
         return Err(io::Error::other("诊断历史格式无效"));
     }
@@ -224,12 +240,23 @@ struct Store {
     next_id: u64,
 }
 
+pub(super) fn directory(root: &Path) -> io::Result<PathBuf> {
+    let root = root.canonicalize()?;
+    validate_directory_chain(&root)?;
+    let directory = root.join("diagnostics");
+    crate::storage::permissions::ensure_directory(&directory)?;
+    Ok(directory)
+}
+
 impl Store {
     fn open(root: &Path) -> io::Result<Self> {
-        let directory = root.canonicalize()?.join("diagnostics");
-        validate_directory_chain(directory.parent().unwrap())?;
-        crate::storage::permissions::ensure_directory(&directory)?;
-        let mut store = Self { directory, segment: Segment::empty(), slot: 0, next_id: 1 };
+        let directory = directory(root)?;
+        let mut store = Self {
+            directory,
+            segment: Segment::empty(),
+            slot: 0,
+            next_id: 1,
+        };
         for index in 0..SLOTS {
             let segment = read_segment(&slot_path(&store.directory, index))?;
             if segment.last_id() >= store.next_id {
@@ -270,17 +297,25 @@ impl Store {
             self.push(first)?;
             let deadline = Instant::now() + Duration::from_millis(250);
             for _ in 1..ROWS {
-                let Ok(entry) = receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) else {
+                let Ok(entry) =
+                    receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                else {
                     break;
                 };
                 self.push(entry)?;
             }
             let dropped = DROPPED.load(Ordering::Relaxed);
             if dropped > reported {
-                self.push(Entry::new(None, None, Stage::Overflow, Outcome::Failed, Metrics {
-                    count: Some(dropped - reported),
-                    ..Default::default()
-                }))?;
+                self.push(Entry::new(
+                    None,
+                    None,
+                    Stage::Overflow,
+                    Outcome::Failed,
+                    Metrics {
+                        count: Some(dropped - reported),
+                        ..Default::default()
+                    },
+                ))?;
                 reported = dropped;
             }
             self.flush()?;
@@ -293,7 +328,10 @@ pub(crate) struct Guard(Option<JoinHandle<()>>);
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        WRITER.lock().unwrap_or_else(|error| error.into_inner()).take();
+        WRITER
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
         if let Some(writer) = self.0.take() {
             let _ = writer.join();
         }
@@ -307,18 +345,22 @@ pub(crate) fn start(root: &Path) -> Option<Guard> {
     }
     let result = Store::open(root).and_then(|store| {
         let (sender, receiver) = mpsc::sync_channel(super::QUEUE_SIZE);
-        let handle = std::thread::Builder::new().name("network-history".into()).spawn(move || {
-            if let Err(error) = store.run(receiver) {
-                FAILED.store(true, Ordering::Relaxed);
-                tracing::warn!(kind = ?error.kind(), "无法继续写入网络诊断历史");
-            }
-        })?;
+        let handle = std::thread::Builder::new()
+            .name("network-history".into())
+            .spawn(move || {
+                if let Err(error) = store.run(receiver) {
+                    FAILED.store(true, Ordering::Relaxed);
+                    tracing::warn!(kind = ?error.kind(), "无法继续写入网络诊断历史");
+                }
+            })?;
         *slot = Some(sender);
         Ok(Guard(Some(handle)))
     });
     FAILED.store(result.is_err(), Ordering::Relaxed);
     DROPPED.store(0, Ordering::Relaxed);
-    result.map_err(|error| tracing::warn!(kind = ?error.kind(), "网络诊断历史不可用")).ok()
+    result
+        .map_err(|error| tracing::warn!(kind = ?error.kind(), "网络诊断历史不可用"))
+        .ok()
 }
 
 #[cfg(feature = "agent-base")]
@@ -331,12 +373,19 @@ pub(crate) fn status() -> serde_json::Value {
 
 #[cfg(any(feature = "agent-base", test))]
 pub(crate) fn page(root: &Path, before: Option<u64>) -> io::Result<serde_json::Value> {
-    let directory = root.join("diagnostics");
+    if before.is_some_and(|cursor| !(1..=MAX_ID).contains(&cursor)) {
+        return Err(io::Error::other("诊断历史游标无效"));
+    }
+    let directory = root.canonicalize()?.join("diagnostics");
     validate_directory_chain(&directory)?;
     let mut entries = Vec::new();
     for index in 0..SLOTS {
-        entries.extend(read_segment(&slot_path(&directory, index))?.entries.into_iter()
-            .filter(|entry| entry.id < before.unwrap_or(MAX_ID)));
+        entries.extend(
+            read_segment(&slot_path(&directory, index))?
+                .entries
+                .into_iter()
+                .filter(|entry| entry.id < before.unwrap_or(MAX_ID)),
+        );
     }
     entries.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.id));
     let more = entries.len() > ROWS;
@@ -357,7 +406,13 @@ mod tests {
         let peer = Identity::generate().node_id();
         let mut store = Store::open(&root).unwrap();
         for index in 0..=ROWS {
-            let mut entry = Entry::new(Some(peer), Some(1), Stage::Authorization, Outcome::Failed, Metrics::default());
+            let mut entry = Entry::new(
+                Some(peer),
+                Some(1),
+                Stage::Authorization,
+                Outcome::Failed,
+                Metrics::default(),
+            );
             entry.timestamp_ms = DAY_MS;
             store.push(entry).unwrap();
             if index == ROWS {
@@ -367,14 +422,31 @@ mod tests {
         store.flush().unwrap();
         let mut restarted = Store::open(&root).unwrap();
         assert_eq!(restarted.next_id, ROWS as u64 + 2);
-        restarted.push(Entry::new(None, None, Stage::Signal, Outcome::Ready, Metrics::default())).unwrap();
+        restarted
+            .push(Entry::new(
+                None,
+                None,
+                Stage::Signal,
+                Outcome::Ready,
+                Metrics::default(),
+            ))
+            .unwrap();
         assert_eq!(restarted.slot, 2);
         restarted.flush().unwrap();
         let latest = page(&root, None).unwrap();
         assert_eq!(latest["more"], true);
         assert!(!latest.to_string().contains(&peer.to_hex()));
         assert_eq!(latest["entries"][0]["stage"], "signal");
-        assert_eq!(latest["entries"][1]["connectionId"], latest["entries"][2]["connectionId"]);
-        assert_eq!(page(&root, Some(3)).unwrap()["entries"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            latest["entries"][1]["connectionId"],
+            latest["entries"][2]["connectionId"]
+        );
+        assert_eq!(
+            page(&root, Some(3)).unwrap()["entries"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
     }
 }

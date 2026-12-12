@@ -4,6 +4,7 @@ use crate::node::composition::forwarding::{self, ForwardManager};
 use crate::node::composition::runtime;
 use crate::node::composition::settings::ConfigRecord;
 use crate::node::core::control::{self, NodeControl, SequencedEvent};
+use crate::transport::diagnostic;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
@@ -214,9 +215,35 @@ impl Agent {
                     .list_services(NodeId::from_hex(&peer).map_err(|e| e.to_string())?)
                     .await?
             )),
-            Command::ConnectionLogs { epoch, after } => Ok(json!(
-                crate::transport::live_log::page(&self.epoch, epoch.as_deref(), after)
-            )),
+            Command::ConnectionLogs { epoch, after } => {
+                let mut page = json!(crate::transport::live_log::page(
+                    &self.epoch,
+                    epoch.as_deref(),
+                    after
+                ));
+                page["capture"] = diagnostic::capture_status();
+                page["history"] = diagnostic::history::status();
+                Ok(page)
+            }
+            Command::DiagnosticHistory { before } => {
+                let root = self.paths.root.clone();
+                tokio::task::spawn_blocking(move || diagnostic::history::page(&root, before))
+                    .await
+                    .map_err(|_| "诊断历史查询中断")?
+                    .map_err(|_| "无法读取诊断历史".to_owned())
+            }
+            Command::StartDiagnostics { seconds } => {
+                let root = self.paths.root.clone();
+                tokio::task::spawn_blocking(move || diagnostic::start_managed(&root, seconds))
+                    .await
+                    .map_err(|_| "诊断启动中断")?
+            }
+            Command::StopDiagnostics {} => {
+                tokio::task::spawn_blocking(diagnostic::stop)
+                    .await
+                    .map_err(|_| "诊断停止中断")?;
+                Ok(diagnostic::capture_status())
+            }
             Command::Connect { peer, password } => {
                 let password = password
                     .map(crate::node::core::remote_auth::SecretPassword::new)
