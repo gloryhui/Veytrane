@@ -1,8 +1,3 @@
-//! Opt-in, bounded UDP/PUNCH diagnostics for the Windows Agent.
-//!
-//! This sink is deliberately not connected to the general tracing subscriber.
-//! Callers may only emit the explicitly modelled fields below.
-
 use super::live_log::{Level, record};
 use crate::identity::NodeId;
 use crate::nat::punch::PunchToken;
@@ -12,7 +7,12 @@ use std::{
     io::{self, Write},
     net::SocketAddr,
     path::Path,
-    sync::{Mutex, OnceLock},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, SyncSender},
+    },
+    thread::JoinHandle,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -48,7 +48,79 @@ impl Sink {
     }
 }
 
-static SINK: OnceLock<Mutex<Option<Sink>>> = OnceLock::new();
+const QUEUE_SIZE: usize = 512;
+
+struct Capture {
+    sender: SyncSender<String>,
+    writer: JoinHandle<()>,
+    deadline: Instant,
+    dropped: Arc<AtomicU64>,
+}
+
+impl Capture {
+    fn start(mut sink: Sink) -> io::Result<Self> {
+        let (sender, receiver) = mpsc::sync_channel::<String>(QUEUE_SIZE);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let lost = dropped.clone();
+        let deadline = sink.deadline;
+        let writer = std::thread::Builder::new()
+            .name("network-diagnostics".into())
+            .spawn(move || {
+                let mut reported = 0;
+                while let Ok(line) =
+                    receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                {
+                    let total = lost.load(Ordering::Relaxed);
+                    if total > reported {
+                        if !sink.write(&format!(
+                            r#"{{"ts_unix_ms":{},"event":"diagnostic_overflow","dropped":{total}}}"#,
+                            timestamp_ms()
+                        )) {
+                            break;
+                        }
+                        reported = total;
+                    }
+                    if !sink.write(&line) || sink.records == MAX_RECORDS || sink.bytes == MAX_BYTES {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            sender,
+            writer,
+            deadline,
+            dropped,
+        })
+    }
+
+    fn active(&self) -> bool {
+        Instant::now() < self.deadline && !self.writer.is_finished()
+    }
+
+    fn finish(self) {
+        drop(self.sender);
+        let _ = self.writer.join();
+    }
+}
+
+static CAPTURE: Mutex<Option<Capture>> = Mutex::new(None);
+static CONTROL: Mutex<()> = Mutex::new(());
+
+pub fn stop() {
+    let _control = CONTROL.lock().unwrap_or_else(|error| error.into_inner());
+    let capture = CAPTURE.lock().ok().and_then(|mut slot| slot.take());
+    if let Some(capture) = capture {
+        capture.finish();
+    }
+}
+
+pub struct CaptureGuard;
+
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        stop();
+    }
+}
 
 /// Create a private, new diagnostic file and start its fixed deadline.
 ///
@@ -74,6 +146,15 @@ pub fn configure(path: &Path, seconds: u64) -> io::Result<()> {
         )
     })?;
     validate_directory_chain(parent)?;
+    let _control = CONTROL
+        .lock()
+        .map_err(|_| io::Error::other("diagnostic log state is unavailable"))?;
+    if enabled() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "diagnostic log is already configured",
+        ));
+    }
     let file = open_new_private(path)?;
     let configured = Sink {
         file,
@@ -81,17 +162,14 @@ pub fn configure(path: &Path, seconds: u64) -> io::Result<()> {
         bytes: 0,
         records: 0,
     };
-    let slot = SINK.get_or_init(|| Mutex::new(None));
-    let mut sink = slot
+    let capture = Capture::start(configured)?;
+    let previous = CAPTURE
         .lock()
-        .map_err(|_| io::Error::other("diagnostic log state is unavailable"))?;
-    if sink.is_some() {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "diagnostic log is already configured",
-        ));
+        .map_err(|_| io::Error::other("diagnostic log state is unavailable"))?
+        .replace(capture);
+    if let Some(previous) = previous {
+        previous.finish();
     }
-    *sink = Some(configured);
     Ok(())
 }
 
@@ -150,39 +228,22 @@ fn protect_current_user(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn write_record(line: String) {
-    let Some(slot) = SINK.get() else {
-        return;
-    };
-    let Ok(mut sink) = slot.lock() else {
-        return;
-    };
-    let Some(active) = sink.as_mut() else {
-        return;
-    };
-    if !active.write(&line) {
-        *sink = None;
-    }
-}
-
-fn enabled() -> bool {
-    let Some(slot) = SINK.get() else {
-        return false;
-    };
-    let Ok(mut sink) = slot.lock() else {
-        return false;
-    };
-    if sink
-        .as_ref()
-        .is_some_and(|active| Instant::now() >= active.deadline)
+pub(crate) fn write_record(line: String) {
+    if let Ok(slot) = CAPTURE.lock()
+        && let Some(active) = slot.as_ref().filter(|capture| capture.active())
+        && active.sender.try_send(line).is_err()
     {
-        *sink = None;
-        return false;
+        active.dropped.fetch_add(1, Ordering::Relaxed);
     }
-    sink.is_some()
 }
 
-fn timestamp_ms() -> u128 {
+pub(crate) fn enabled() -> bool {
+    CAPTURE
+        .lock()
+        .is_ok_and(|slot| slot.as_ref().is_some_and(Capture::active))
+}
+
+pub(crate) fn timestamp_ms() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -218,12 +279,37 @@ pub fn startup(max_seconds: u64) {
         return;
     }
     write_record(format!(
-        r#"{{"ts_unix_ms":{},"event":"diagnostic_start","max_seconds":{},"max_bytes":{},"max_records":{}}}"#,
+        r#"{{"ts_unix_ms":{},"event":"diagnostic_start","schema":2,"os":"{}","arch":"{}","version":"{}","max_seconds":{},"max_bytes":{},"max_records":{}}}"#,
         timestamp_ms(),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        env!("CARGO_PKG_VERSION"),
         max_seconds.min(MAX_SECONDS),
         MAX_BYTES,
         MAX_RECORDS
     ));
+}
+
+pub(crate) fn socket_error(operation: &'static str, error: &io::Error, packet_loss: bool) {
+    record(
+        None,
+        None,
+        if packet_loss {
+            Level::Warn
+        } else {
+            Level::Error
+        },
+        format_args!(
+            "QUIC UDP {operation} · {:?} · OS {:?}{}",
+            error.kind(),
+            error.raw_os_error(),
+            if packet_loss {
+                " · 按单包丢失处理"
+            } else {
+                ""
+            }
+        ),
+    );
 }
 
 pub fn punch_send_ok(local: Option<SocketAddr>, token: &PunchToken, target: SocketAddr) {
@@ -523,6 +609,30 @@ mod tests {
             },
             path,
         )
+    }
+
+    #[test]
+    fn capture_drains_queued_records_and_reports_overflow() {
+        let scope = TestScope::new("async-sink");
+        let (sink, path) = local_sink(
+            &scope,
+            "queued.jsonl",
+            Instant::now() + Duration::from_secs(30),
+        );
+        let capture = Capture::start(sink).unwrap();
+        capture.dropped.store(3, Ordering::Relaxed);
+        capture
+            .sender
+            .try_send(r#"{"event":"ready"}"#.into())
+            .unwrap();
+        capture.finish();
+        let lines = std::fs::read_to_string(path).unwrap();
+        let entries: Vec<serde_json::Value> = lines
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(entries[0]["dropped"], 3);
+        assert_eq!(entries[1]["event"], "ready");
     }
 
     #[test]

@@ -78,6 +78,7 @@ pub(super) async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.initialize && !paths.config().try_exists()? {
         configuration::initialize(&paths)?;
     }
+    let _capture = p2p_file::transport::diagnostic::CaptureGuard;
     if let Some(path) = args.diagnostic_log.as_deref() {
         let seconds = args.diagnostic_seconds.unwrap_or(90);
         p2p_file::transport::diagnostic::configure(path, seconds)?;
