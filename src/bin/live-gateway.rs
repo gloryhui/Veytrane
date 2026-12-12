@@ -1,6 +1,6 @@
 //! Isolated broadcaster gateway. MediaMTX remains an unmodified external process.
 use clap::Parser;
-use p2p_file::node::products::live;
+use p2p_file::{net::NetworkFamilies, node::products::live};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -18,6 +18,8 @@ struct Args {
     /// Isolated same-machine test only: no STUN, include loopback candidates.
     #[arg(long)]
     loopback_test: bool,
+    #[arg(long, value_enum, default_value = "dual-stack")]
+    ip_family: NetworkFamilies,
 }
 
 #[tokio::main]
@@ -36,6 +38,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         return Ok(());
     }
-    live::run_gateway(&root, args.loopback_test).await?;
+    live::run_gateway(&root, args.loopback_test, args.ip_family).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ip_family_defaults_to_dual_stack_and_accepts_all_modes() {
+        let args = Args::try_parse_from(["live-gateway", "--data-dir", "."]).unwrap();
+        assert_eq!(args.ip_family, NetworkFamilies::DualStack);
+        for (value, expected) in [
+            ("dual-stack", NetworkFamilies::DualStack),
+            ("ipv4-only", NetworkFamilies::Ipv4Only),
+            ("ipv6-only", NetworkFamilies::Ipv6Only),
+        ] {
+            let args = Args::try_parse_from([
+                "live-gateway",
+                "--data-dir",
+                ".",
+                "--ip-family",
+                value,
+            ])
+            .unwrap();
+            assert_eq!(args.ip_family, expected, "{value}");
+        }
+    }
 }
