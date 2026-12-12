@@ -3152,12 +3152,7 @@ async fn run_session<B>(
                             let _ = events.send(SessionEvent::Diagnostic(message.into())).await;
                             continue;
                         }
-                        let _ = events
-                            .send(SessionEvent::Diagnostic(format!(
-                                "已存在对端 {} 的连接请求，忽略重复点击",
-                                peer.short()
-                            )))
-                            .await;
+                        debug!(peer = %peer.short(), "已有连接请求在处理，合并重复请求");
                     }
                     BeginPeerAttempt::AtCapacity => {
                         let _ = events
