@@ -451,8 +451,9 @@ pub async fn run_viewer(
     let mut opened = false;
     println!("Veytrane Live 观看端\n观看地址：{VIEWER_URL}\n保持此窗口运行，Ctrl+C 退出。");
     loop {
-        let (control, mut events) =
-            runtime::spawn(identity.clone(), session(&s, loopback_test, families)?)?;
+        let mut config = session(&s, loopback_test, families)?;
+        let mut waiting = config.wait_for_online(peer);
+        let (control, mut events) = runtime::spawn(identity.clone(), config)?;
         let mut forwards = ForwardManager::default();
         let prepared = match forwarding::prepare(&forwards, &s, &control, None).await {
             Ok(plan) => plan,
@@ -462,7 +463,7 @@ pub async fn run_viewer(
             }
         };
         let _ = forwards.commit(prepared);
-        let updates = match control.connection_updates(peer).await {
+        let mut updates = match control.connection_updates(peer).await {
             Ok(updates) => updates,
             Err(e) => {
                 forwards.shutdown().await;
@@ -487,8 +488,21 @@ pub async fn run_viewer(
             tokio::select! {
                 _ = &mut shutdown => break false,
                 _ = &mut recovery => break true,
+                changed = waiting.changed() => {
+                    if changed.is_err() { break true; }
+                    if waiting.borrow().is_some() {
+                        println!("主播尚未上线，上线后自动连接。");
+                        watchdog = super::recovery::ClientRecovery::default();
+                    }
+                    interval.reset_immediately();
+                }
+                changed = updates.changed() => {
+                    if changed.is_err() { break true; }
+                    interval.reset_immediately();
+                }
                 event = events.recv() => match event { Some(event) => log_connection_event(&event), None => break true },
                 _ = interval.tick() => {
+                    if waiting.borrow().is_some() { continue; }
                     let connected = updates.borrow().as_ref().is_some_and(|c| c.close_reason().is_none());
                     if !connected { let _ = control.request_peer_connection(peer); }
                     let ready = connected && http_ready().await;
@@ -557,6 +571,82 @@ fn open_browser() -> io::Result<()> {
 mod tests {
     use super::*;
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn late_host_registration_completes_the_same_lookup_but_manual_lookup_expires() {
+        use crate::discovery::signal::{SignalServerConfig, run_signal_server_on_with};
+        use crate::node::core::control::SessionEvent;
+        use crate::node::core::network_state::{PEER_LOOKUP_TIMEOUT, PeerLifecycle};
+        use tokio::{net::TcpListener, time};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let signal = tokio::spawn(run_signal_server_on_with(
+            listener,
+            SignalServerConfig::for_tests(),
+        ));
+        let host = Identity::generate();
+        let peer = host.node_id();
+        let password = SecretPassword::generate().unwrap();
+        let mut settings = settings(std::env::temp_dir(), address);
+        settings.remote_auth = Some(RemoteVerifier::create(&password).unwrap());
+        let host_config = session(&settings, true, crate::net::NetworkFamilies::Ipv6Only).unwrap();
+        let mut client_config = host_config.clone();
+        let mut waiting = client_config.wait_for_online(peer);
+        let (viewer, mut events) = runtime::spawn(Identity::generate(), client_config).unwrap();
+        let manual_peer = Identity::generate().node_id();
+        viewer
+            .connect_peer_with_password(peer, password.clone())
+            .unwrap();
+        viewer
+            .connect_peer_with_password(manual_peer, password)
+            .unwrap();
+        time::timeout(Duration::from_secs(5), waiting.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        let generation = waiting.borrow_and_update().unwrap();
+        time::timeout(PEER_LOOKUP_TIMEOUT + Duration::from_secs(3), async {
+            while let Some(event) = events.recv().await {
+                if let SessionEvent::PeerState {
+                    peer: target,
+                    state: PeerLifecycle::Failed(reason),
+                    ..
+                } = event
+                    && target == manual_peer
+                {
+                    assert!(reason.contains("候选等待超时"));
+                    return;
+                }
+            }
+            panic!("viewer stopped while waiting for the manual timeout");
+        })
+        .await
+        .unwrap();
+        time::sleep(Duration::from_secs(1)).await;
+        let state = viewer.snapshot().unwrap();
+        assert_eq!(state.peers[&peer.to_hex()].phase, "pending");
+        assert_eq!(state.peers[&peer.to_hex()].generation, generation);
+        let mut updates = viewer.connection_updates(peer).await.unwrap();
+        let (gateway, _gateway_events) = runtime::spawn(host, host_config).unwrap();
+        let remote = time::timeout(Duration::from_secs(8), updates.wait_for(Option::is_some))
+            .await
+            .unwrap()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .remote_address();
+        assert!(remote.is_ipv6());
+        let state = viewer.snapshot().unwrap();
+        let connected = &state.peers[&peer.to_hex()];
+        assert_eq!(connected.generation, generation);
+        assert!(connected.outbound_password);
+        assert!(waiting.borrow().is_none());
+        stop_control(viewer).await;
+        stop_control(gateway).await;
+        signal.abort();
+        let _ = signal.await;
+    }
 
     #[test]
     fn media_candidates_only_point_to_the_viewers_tcp_forward() {

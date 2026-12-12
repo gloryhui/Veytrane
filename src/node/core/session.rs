@@ -230,6 +230,7 @@ pub struct NodeSessionConfig {
     pub max_peers: usize,
     pub signal_server: String,
     pub signal_tls: Option<crate::discovery::signal_tls::SignalTlsClient>,
+    online_wait: Option<(NodeId, watch::Sender<Option<u64>>)>,
     pub remote_auth: Option<RemoteVerifier>,
     pub trusted_devices: Vec<crate::node::core::trusted_devices::TrustedDevice>,
     #[cfg(test)]
@@ -263,6 +264,7 @@ impl NodeSessionConfig {
             max_peers: DEFAULT_MAX_PEERS,
             signal_server: signal_server.into(),
             signal_tls: None,
+            online_wait: None,
             remote_auth: None,
             trusted_devices: Vec::new(),
             #[cfg(test)]
@@ -279,6 +281,13 @@ impl NodeSessionConfig {
             #[cfg(all(test, feature = "agent-files"))]
             transfer: None,
         }
+    }
+
+    #[cfg(any(feature = "live", feature = "sub2api-runtime", test))]
+    pub(crate) fn wait_for_online(&mut self, peer: NodeId) -> watch::Receiver<Option<u64>> {
+        let (sender, receiver) = watch::channel(None);
+        self.online_wait = Some((peer, sender));
+        receiver
     }
 
     pub fn with_peer_capacity(mut self, max_peers: usize) -> Self {
@@ -1862,6 +1871,18 @@ async fn run_session<B>(
     }
 
     while !session_shutdown {
+        if let Some((peer, sender)) = &config.online_wait {
+            let waiting = *sender.borrow();
+            if let Some(generation) = waiting
+                && (signal.is_none()
+                    || !peers.is_current(*peer, generation)
+                    || peers.state(*peer) != Some(&PeerLifecycle::PeerPending)
+                    || manually_disconnected.contains(peer)
+                    || resource_policy.borrow().for_peer(*peer).disabled)
+            {
+                sender.send_replace(None);
+            }
+        }
         enum Wake {
             Command(Option<SessionCommand>),
             Signal(Result<SignalMessage>),
@@ -4050,21 +4071,30 @@ async fn run_session<B>(
                         .await;
                 }
                 SignalMessage::PeerPending { node_id } => {
-                    if peers.state(node_id) == Some(&PeerLifecycle::PeerPending) {
+                    if peers.state(node_id) == Some(&PeerLifecycle::PeerPending)
+                        && let Some(generation) = peers.generation(node_id)
+                    {
                         note(
                             Some(node_id),
-                            peers.generation(node_id),
+                            Some(generation),
                             Stage::Lookup,
                             Outcome::Waiting,
                             Metrics::default(),
                         );
-                        emit_peer_state(
-                            &events,
-                            node_id,
-                            peers.generation(node_id).unwrap_or_default(),
-                            PeerLifecycle::PeerPending,
-                        )
-                        .await;
+                        if let Some((peer, sender)) = &config.online_wait
+                            && *peer == node_id
+                        {
+                            sender.send_if_modified(|current| {
+                                if *current == Some(generation) {
+                                    return false;
+                                }
+                                *current = Some(generation);
+                                true
+                            });
+                        } else {
+                            emit_peer_state(&events, node_id, generation, PeerLifecycle::PeerPending)
+                                .await;
+                        }
                         emit_lifecycle(&events, NetworkLifecycle::PeerPending { peer: node_id })
                             .await;
                     }
@@ -5572,6 +5602,15 @@ async fn run_session<B>(
                         .await;
                 }
                 for (peer, generation) in peers.expired_lookups(time::Instant::now()) {
+                    if signal.is_some()
+                        && config.online_wait.as_ref().is_some_and(|(target, sender)| {
+                            *target == peer
+                                && sender.receiver_count() != 0
+                                && *sender.borrow() == Some(generation)
+                        })
+                    {
+                        continue;
+                    }
                     let state = PeerLifecycle::Failed("目标离线或候选等待超时，请重试连接".into());
                     if peers.transition(peer, generation, state.clone()) {
                         fresh_lookup_peers.remove(&peer);

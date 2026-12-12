@@ -233,6 +233,7 @@ pub async fn run_client(embedded_profile: &str) -> io::Result<()> {
     loop {
         let mut session = settings.session().map_err(error)?;
         session.tunnel_rules.clear();
+        let mut waiting = session.wait_for_online(peer);
         let (control, mut events) = runtime::spawn(identity.clone(), session)?;
         let mut forwards = ForwardManager::default();
         let prepared = match forwarding::prepare(&forwards, &settings, &control, None).await {
@@ -243,7 +244,7 @@ pub async fn run_client(embedded_profile: &str) -> io::Result<()> {
             }
         };
         let _ = forwards.commit(prepared);
-        let connection_updates = control.connection_updates(peer).await.map_err(error)?;
+        let mut connection_updates = control.connection_updates(peer).await.map_err(error)?;
         control
             .connect_peer_with_password(peer, password.clone())
             .map_err(error)?;
@@ -260,11 +261,24 @@ pub async fn run_client(embedded_profile: &str) -> io::Result<()> {
             tokio::select! {
                 _ = &mut shutdown => break false,
                 _ = &mut recovery => break true,
+                changed = waiting.changed() => {
+                    if changed.is_err() { break true; }
+                    if waiting.borrow().is_some() {
+                        println!("专用接入节点尚未上线，上线后自动连接。");
+                        watchdog = super::recovery::ClientRecovery::default();
+                    }
+                    interval.reset_immediately();
+                }
+                changed = connection_updates.changed() => {
+                    if changed.is_err() { break true; }
+                    interval.reset_immediately();
+                }
                 event = events.recv() => match event {
                     Some(event) => log_connection_event(&event),
                     None => break true,
                 },
                 _ = interval.tick() => {
+                    if waiting.borrow().is_some() { continue; }
                     // Healthy QUIC sessions do not need a new signaling pairing
                     // every readiness poll. Retry only when the peer is absent.
                     let peer_ready = connection_updates.borrow().as_ref().is_some_and(|c| c.close_reason().is_none());
