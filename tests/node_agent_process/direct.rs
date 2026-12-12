@@ -131,6 +131,105 @@ async fn ipv4_listener(node: &Node) -> std::net::SocketAddr {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_diagnostics_link_authorized_quic_to_a_failed_tcp_open() {
+    let sandbox = Sandbox::new();
+    let (mut client, mut server) = configured_pair(&sandbox, false).await;
+    let peer = server.id();
+    let endpoint = ipv4_listener(&server).await;
+    let capture = client.ok(Api::StartDiagnostics { seconds: 90 }).await;
+    cli_ok(
+        &client.root,
+        &["connect-address", &peer, &endpoint.to_string()],
+    );
+    wait_peer(&client, &peer).await;
+    assert_eq!(client.ok(Api::Status).await["node"]["signal"], "disabled");
+
+    let port = free_tcp();
+    let mut config = client.config().await;
+    config["settings"]["forwards"] = json!([forward("missing-target", &peer, port)]);
+    config["settings"]["service_ids"] = json!({"missing-target":"unpublished"});
+    assert!(client.apply(&config).await.error.is_none());
+    let _stream = tokio::net::TcpStream::connect(port).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let failure = loop {
+        let page = client.ok(Api::DiagnosticHistory { before: None }).await;
+        let serialized = page.to_string();
+        for private in [peer.as_str(), "127.0.0.1", "missing-target", "unpublished"] {
+            assert!(!serialized.contains(private));
+        }
+        if let Some(entry) = page["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["stage"] == "forward_open" && entry["outcome"] == "failed")
+        {
+            break entry.clone();
+        }
+        assert!(Instant::now() < deadline, "missing TCP failure in {page}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let connection_id = failure["connectionId"].as_u64().unwrap();
+    let live = client
+        .ok(Api::ConnectionLogs {
+            epoch: None,
+            after: 0,
+        })
+        .await;
+    assert!(live["entries"].as_array().unwrap().iter().any(|entry| {
+        entry["connectionId"] == connection_id && entry["peerKey"] == failure["peer"]
+    }));
+    assert_eq!(client.ok(Api::StopDiagnostics {}).await["active"], false);
+    let path = client
+        .root
+        .join("diagnostics")
+        .join(capture["file"].as_str().unwrap());
+    let raw = fs::read_to_string(path).unwrap();
+    assert!(!raw.contains("missing-target") && !raw.contains("unpublished"));
+    let events: Vec<Value> = raw
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|event| event["peer"] == peer && event["connection_id"] == connection_id)
+        .collect();
+    for stage in [
+        "identity",
+        "hello_sent",
+        "hello_received",
+        "ready_sent",
+        "ready_received",
+        "authorization",
+    ] {
+        assert!(
+            events
+                .iter()
+                .any(|event| event["stage"] == stage && event["outcome"] == "ready"),
+            "{stage}"
+        );
+    }
+    assert!(
+        events
+            .iter()
+            .any(|event| event["event"] == "session_quic_negotiation"
+                && event.get("route") == Some(&Value::Null)
+                && event["trace"]["event"] == "frame_io")
+    );
+    assert!(events.iter().any(|event| event["event"] == "session_winner"
+        && event["path_kind"] == "direct"
+        && event["remote"] == endpoint.to_string()));
+    assert!(
+        events
+            .iter()
+            .any(|event| event["event"] == "session_quic_quality"
+                && event["trace"]["rtt_us"].is_number()
+                && event["trace"]["mtu"].is_number())
+    );
+    assert!(events.iter().any(|event| event["stage"] == "forward_open"
+        && event["outcome"] == "failed"
+        && event["metrics"]["rule"] == failure["metrics"]["rule"]));
+    client.stop().await;
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn file_disabled_agents_keep_speed_tcp_and_reconnect_without_file_storage() {
     use p2p_file::node::api::protocol::SpeedtestDirection;
 

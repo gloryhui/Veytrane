@@ -30,10 +30,10 @@ impl Sandbox {
         // macOS's per-user temp directory can exceed the Unix socket path limit
         // once the node directory and agent.sock are appended.
         #[cfg(target_os = "macos")]
-        let temporary = PathBuf::from("/tmp");
+        let name = format!("{:08x}", rand::random::<u32>());
         #[cfg(not(target_os = "macos"))]
-        let temporary = std::env::temp_dir();
-        let path = temporary.join(format!("p2p-node-process-{:032x}", rand::random::<u128>()));
+        let name = format!("p2p-node-process-{:032x}", rand::random::<u128>());
+        let path = std::env::temp_dir().join(name);
         fs::create_dir(&path).unwrap();
         Self(path)
     }
