@@ -3,7 +3,7 @@ setlocal EnableExtensions
 
 title Veytrane Windows Build and Deploy
 
-set "P2P_REPO=F:\git\p2p_file"
+for %%I in ("%~dp0..") do set "P2P_REPO=%%~fI"
 set "P2P_TARGET=x86_64-pc-windows-msvc"
 set "P2P_EDITION=standard"
 set "P2P_DESKTOP_FEATURES=desktop-client"
