@@ -12,7 +12,7 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Semaphore, mpsc, watch};
 
-const RECOVERY_CANDIDATE_TTL: Duration = Duration::from_secs(15);
+const RECOVERY_CANDIDATE_TTL: Duration = Duration::from_secs(60);
 const SHORT_LOOKUP_WINDOW: Duration = Duration::from_secs(10);
 pub(super) const MAX_SHORT_LOOKUP_IPS: usize = 1024;
 pub const NODE_LOOKUP_WINDOW: Duration = Duration::from_secs(10);

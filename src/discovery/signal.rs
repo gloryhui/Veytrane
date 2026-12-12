@@ -520,10 +520,38 @@ mod tests {
             let mut reg = registry.lock().await;
             for entries in reg.recovery.values_mut() {
                 for entry in entries.values_mut() {
-                    entry.expires_at = tokio::time::Instant::now();
+                    entry.expires_at -= Duration::from_secs(31);
                 }
             }
         }
+        b.request_lookup(alice.node_id()).await.unwrap();
+        assert!(matches!(b.next_event().await.unwrap(),
+            SignalMessage::PeerCandidates { candidates, .. } if candidates == vec![fresh, primary]));
+        let _ = a.next_event().await.unwrap();
+
+        {
+            let mut reg = registry.lock().await;
+            for entries in reg.recovery.values_mut() {
+                for entry in entries.values_mut() {
+                    entry.expires_at -= Duration::from_secs(29);
+                }
+            }
+        }
+        b.request_lookup(alice.node_id()).await.unwrap();
+        assert!(matches!(b.next_event().await.unwrap(),
+            SignalMessage::PeerCandidates { candidates, .. } if candidates == vec![primary]));
+        let _ = a.next_event().await.unwrap();
+
+        a.request_recovery_lookup(bob.node_id(), &[fresh])
+            .await
+            .unwrap();
+        let _ = a.next_event().await.unwrap();
+        let _ = b.next_event().await.unwrap();
+        drop(b);
+        wait_for_registry(&registry, |reg| !reg.peers.contains_key(&bob.node_id())).await;
+        b = SignalingClient::connect(&addr.to_string(), &bob, vec![])
+            .await
+            .unwrap();
         b.request_lookup(alice.node_id()).await.unwrap();
         assert!(matches!(b.next_event().await.unwrap(),
             SignalMessage::PeerCandidates { candidates, .. } if candidates == vec![primary]));
