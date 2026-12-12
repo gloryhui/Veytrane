@@ -6109,6 +6109,7 @@ async fn start_tunnel_rule(
     let (errors_tx, mut errors_rx) = mpsc::channel(32);
     let task_events = events.clone();
     let task_rule_id = rule_id.clone();
+    let rule_key = history::rule_key(&rule_id);
     let stream_owner = stream_owner.clone();
     tunnel_tasks.spawn(async move {
         let forward = veytrane_tcp::forward_with_owner(
@@ -6121,7 +6122,25 @@ async fn start_tunnel_rule(
             move |tcp, connection, _target| {
                 let service_id = service_id.clone();
                 async move {
-                    let stream = crate::node::core::services::open_tcp(&connection, &service_id).await?;
+                    let started = time::Instant::now();
+                    let stream = super::services::open_tcp_detailed(&connection, &service_id)
+                        .await
+                        .inspect_err(|error| {
+                            let (outcome, cause) =
+                                super::services::forward_result(Stage::ForwardOpen, error.into());
+                            note(
+                                Some(peer),
+                                history::transport_generation(peer, connection.stable_id()),
+                                Stage::ForwardOpen,
+                                outcome,
+                                Metrics {
+                                    rule: Some(rule_key),
+                                    cause,
+                                    elapsed_ms: Some(started.elapsed().as_millis() as u64),
+                                    ..Default::default()
+                                },
+                            );
+                        })?;
                     veytrane_tcp::bridge_tcp(tcp, stream.send, stream.recv).await
                 }
             },

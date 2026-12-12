@@ -168,6 +168,7 @@ async fn direct_diagnostics_link_authorized_quic_to_a_failed_tcp_open() {
         assert!(Instant::now() < deadline, "missing TCP failure in {page}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
+    assert_eq!(failure["metrics"]["cause"], "unknown_service");
     let connection_id = failure["connectionId"].as_u64().unwrap();
     let live = client
         .ok(Api::ConnectionLogs {
@@ -224,6 +225,7 @@ async fn direct_diagnostics_link_authorized_quic_to_a_failed_tcp_open() {
     );
     assert!(events.iter().any(|event| event["stage"] == "forward_open"
         && event["outcome"] == "failed"
+        && event["metrics"]["cause"] == "unknown_service"
         && event["metrics"]["rule"] == failure["metrics"]["rule"]));
     client.stop().await;
     server.stop().await;

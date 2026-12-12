@@ -3,10 +3,10 @@
 use super::settings::NodeSettings;
 use crate::error::{Error, Result};
 use crate::node::core::control::NodeControl;
-use crate::transport::diagnostic::history::{self, Metrics, Outcome, Stage};
+use crate::transport::diagnostic::history::{self, Metrics, Stage};
 use std::sync::Arc;
 use veytrane_tcp::forwarding::{
-    ForwardEvent, ForwardObserver, ForwardOutcome, ForwardStage, PeerConnection, Prepared,
+    ForwardEvent, ForwardObserver, ForwardStage, PeerConnection, Prepared,
 };
 
 pub(crate) use veytrane_tcp::forwarding::{ForwardManager, PrepareMode};
@@ -16,22 +16,20 @@ fn record(event: ForwardEvent<'_>) {
         .peer
         .zip(event.stable_id)
         .and_then(|(peer, stable_id)| history::transport_generation(peer, stable_id));
+    let stage = match event.stage {
+        ForwardStage::Listener => Stage::Listener,
+        ForwardStage::Wait => Stage::ForwardWait,
+        ForwardStage::Open => Stage::ForwardOpen,
+        ForwardStage::Bridge => Stage::ForwardBridge,
+    };
+    let (outcome, cause) = crate::node::core::services::forward_result(stage, event.outcome);
     history::note(
         event.peer,
         generation,
-        match event.stage {
-            ForwardStage::Listener => Stage::Listener,
-            ForwardStage::Wait => Stage::ForwardWait,
-            ForwardStage::Open => Stage::ForwardOpen,
-            ForwardStage::Bridge => Stage::ForwardBridge,
-        },
-        match event.outcome {
-            ForwardOutcome::Ready => Outcome::Ready,
-            ForwardOutcome::Failed => Outcome::Failed,
-            ForwardOutcome::Timeout => Outcome::Timeout,
-            ForwardOutcome::Unavailable => Outcome::Unavailable,
-        },
+        stage,
+        outcome,
         Metrics {
+            cause,
             rule: event.rule.map(history::rule_key),
             elapsed_ms: event
                 .elapsed

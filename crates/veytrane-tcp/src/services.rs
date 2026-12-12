@@ -181,22 +181,48 @@ async fn prepare(
     }
 }
 
-async fn request(connection: &Connection, message: NodeMessage) -> Result<(BiStream, NodeMessage)> {
+#[derive(Debug)]
+pub enum ServiceError {
+    Rejected(NodeErrorCode),
+    Timeout,
+    Other(Error),
+}
+
+impl From<Error> for ServiceError {
+    fn from(error: Error) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl From<ServiceError> for Error {
+    fn from(error: ServiceError) -> Self {
+        match error {
+            ServiceError::Rejected(code) => Self::Protocol(code.message().into()),
+            ServiceError::Timeout => Self::Transport("节点服务请求超时".into()),
+            ServiceError::Other(error) => error,
+        }
+    }
+}
+
+async fn request(
+    connection: &Connection,
+    message: NodeMessage,
+) -> std::result::Result<(BiStream, NodeMessage), ServiceError> {
     tokio::time::timeout(RPC_TIMEOUT, async {
         let id = rand::random::<u64>().max(1);
         let mut stream = dispatch::open_bi(connection, StreamKind::Service).await?;
         wire::write(&mut stream.send, &NodeFrame::new(id, message)).await?;
         let response = wire::read(&mut stream.recv).await?;
         if response.request_id != id {
-            return Err(Error::Protocol("服务响应请求号不匹配".into()));
+            return Err(Error::Protocol("服务响应请求号不匹配".into()).into());
         }
         match response.message {
-            NodeMessage::Error { code } => Err(Error::Protocol(code.message().into())),
+            NodeMessage::Error { code } => Err(ServiceError::Rejected(code)),
             message => Ok((stream, message)),
         }
     })
     .await
-    .map_err(|_| Error::Transport("节点服务请求超时".into()))?
+    .map_err(|_| ServiceError::Timeout)?
 }
 
 pub async fn list(connection: &Connection) -> Result<Vec<ServiceDescriptor>> {
@@ -209,6 +235,15 @@ pub async fn list(connection: &Connection) -> Result<Vec<ServiceDescriptor>> {
 }
 
 pub async fn open_tcp(connection: &Connection, service_id: &str) -> Result<BiStream> {
+    open_tcp_detailed(connection, service_id)
+        .await
+        .map_err(Into::into)
+}
+
+pub async fn open_tcp_detailed(
+    connection: &Connection,
+    service_id: &str,
+) -> std::result::Result<BiStream, ServiceError> {
     wire::validate_service_id(service_id)?;
     let (stream, reply) = request(
         connection,
@@ -219,7 +254,7 @@ pub async fn open_tcp(connection: &Connection, service_id: &str) -> Result<BiStr
     .await?;
     match reply {
         NodeMessage::TcpReady => Ok(stream),
-        _ => Err(Error::Protocol("服务开流响应类型无效".into())),
+        _ => Err(Error::Protocol("服务开流响应类型无效".into()).into()),
     }
 }
 

@@ -21,7 +21,7 @@ const liveLogEntries=[
 ];
 const historyPageOne=[
  {id:9,timestampMs:diagnosticNow-1000,peer:peerKeys.get(peers[0]),generation:3,connectionId:709,stage:'forward_bridge',outcome:'ready',metrics:{rule:12,inbound:true,outbound:true,tls:true,relayConfigured:false,elapsedMs:42,rttUs:1250},message:'fixture-message',path:'/fixture-path'},
- {id:8,timestampMs:diagnosticNow-2000,peer:peerKeys.get(peers[1]),generation:2,connectionId:708,stage:'forward_wait',outcome:'waiting',metrics:{rule:4,cause:'no_path'}},
+ {id:8,timestampMs:diagnosticNow-2000,peer:peerKeys.get(peers[1]),generation:2,connectionId:708,stage:'forward_open',outcome:'failed',metrics:{rule:4,cause:'target_unavailable'}},
  {id:7,timestampMs:diagnosticNow-3600000,peer:peerKeys.get(peers[0]),generation:2,connectionId:707,stage:'listener',outcome:'failed',metrics:{osError:-1,cause:'incoming_timeout',ipv4:2,ipv6:1,mtu:1200,lostPackets:1,sentPackets:5,address:fixturePrivateMarker,password:fixturePrivateMarker}},
  {id:6,timestampMs:diagnosticNow-4000,peer:null,generation:null,connectionId:null,stage:'overflow',outcome:'failed',metrics:{count:2}},
  {id:5,timestampMs:diagnosticNow-5000,peer:peerKeys.get(peers[0]),generation:1,connectionId:705,stage:'negotiation',outcome:'timeout',metrics:{elapsedMs:1500,cause:'negotiation_timeout'}}
@@ -544,6 +544,7 @@ async function hostScenario({name,host,hostSource,bootstrapHost=null,assertEdita
    assert.equal(ui('history-rows').querySelectorAll('tr').length,9);
    assert.match(ui('diagnostic-history-status').textContent,/已加载 9 条/);
    assert.match(ui('history-rows').textContent,/Ubuntu/);
+   assert.match(ui('history-rows').textContent,/远端目标不可达/);
    assert.doesNotMatch(ui('history-rows').textContent,new RegExp(String(peerKeys.get(peers[0]))));
    for(const text of ['转发桥接','就绪','耗时 42 ms','RTT 1.3 ms','映射 #12','入站 是','系统错误 -1','原因 接入超时'])assert.match(ui('history-rows').textContent,new RegExp(text));
   });

@@ -85,6 +85,14 @@ pub(crate) enum Cause {
     TransportError,
     IdleTimeout,
     NoPath,
+    UnknownService,
+    ServiceBusy,
+    TargetUnavailable,
+    ServiceTimeout,
+    ServiceUnauthorized,
+    ServiceUnsupported,
+    ServiceInvalidRequest,
+    ServiceInternal,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq)]

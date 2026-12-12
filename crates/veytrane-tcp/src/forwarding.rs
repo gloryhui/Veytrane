@@ -36,6 +36,18 @@ pub enum ForwardOutcome {
     Failed,
     Timeout,
     Unavailable,
+    Rejected(veytrane_node::wire::NodeErrorCode),
+}
+
+impl From<&crate::services::ServiceError> for ForwardOutcome {
+    fn from(error: &crate::services::ServiceError) -> Self {
+        use crate::services::ServiceError;
+        match error {
+            ServiceError::Rejected(code) => Self::Rejected(*code),
+            ServiceError::Timeout => Self::Timeout,
+            ServiceError::Other(_) => Self::Failed,
+        }
+    }
 }
 
 pub struct ForwardEvent<'a> {
@@ -534,15 +546,17 @@ async fn open(tcp: tokio::net::TcpStream, route: Route) -> Result<()> {
     };
     let stable_id = Some(connection.stable_id());
     let open_started = Instant::now();
-    let stream = match crate::services::open_tcp(&connection, &route.service).await {
+    let stream = match crate::services::open_tcp_detailed(&connection, &route.service).await {
         Ok(stream) => stream,
         Err(error) => {
+            let outcome = ForwardOutcome::from(&error);
+            let error = Error::from(error);
             notify(
                 diagnostic.as_ref(),
                 &route.rule,
                 stable_id,
                 ForwardStage::Open,
-                ForwardOutcome::Failed,
+                outcome,
                 Some(open_started.elapsed()),
                 os_error(&error),
                 None,
