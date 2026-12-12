@@ -132,10 +132,10 @@ impl ClientRecovery {
         &mut self,
         now: Duration,
         peer_ready: bool,
-        http_ready: bool,
+        http_responded: bool,
         directory: Option<bool>,
     ) -> Option<&'static str> {
-        if http_ready {
+        if http_responded {
             self.missing_since = None;
             self.service_failures = 0;
             return None;

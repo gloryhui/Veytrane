@@ -1544,7 +1544,7 @@ ui('manage-restart').onclick=()=>{ui('management-tools').open=false;ask('重启 
 const originalControls=updateControls;updateControls=function(){originalControls();root.querySelectorAll('[data-reconnect]').forEach(b=>b.disabled=busy||pending())};
 const activityTabs=['history','diagnostics','logs'];
 const logLevel={info:'信息',warn:'警告',error:'错误'};
-const historyStage={network:'网络',udp_bind:'UDP 绑定',stun_dns:'STUN DNS',stun_probe:'STUN 探测',candidates:'候选地址',signal:'信令',signal_dns:'信令 DNS',signal_tcp:'信令 TCP',signal_tls:'信令 TLS',register:'注册',heartbeat:'心跳',lookup:'查找',punch:'打洞',udp_send:'UDP 发送',udp_receive:'UDP 接收',dial:'拨号',accept:'接入',relay:'中继',identity:'身份',negotiation:'协商',hello_sent:'Hello 已发送',hello_received:'Hello 已接收',ready_sent:'Ready 已发送',ready_received:'Ready 已接收',authorization:'认证',session:'会话',transport:'传输',port_rotation:'端口轮换',republish:'重新发布',recovery:'恢复',tunnel:'隧道',overflow:'溢出',listener:'监听',forward_wait:'等待转发',forward_open:'转发建立',forward_bridge:'转发桥接',unknown:'未知'};
+const historyStage={network:'网络',udp_bind:'UDP 绑定',stun_dns:'STUN DNS',stun_probe:'STUN 探测',candidates:'候选地址',signal:'信令',signal_dns:'信令 DNS',signal_tcp:'信令 TCP',signal_tls:'信令 TLS',register:'注册',heartbeat:'心跳',lookup:'查找',punch:'打洞',udp_send:'UDP 发送',udp_receive:'UDP 接收',dial:'拨号',accept:'接入',relay:'中继',identity:'身份',negotiation:'协商',hello_sent:'Hello 已发送',hello_received:'Hello 已接收',ready_sent:'Ready 已发送',ready_received:'Ready 已接收',authorization:'认证',session:'会话',transport:'传输',port_rotation:'端口轮换',republish:'重新发布',recovery:'恢复',tunnel:'隧道',overflow:'溢出',listener:'监听',forward_wait:'等待转发',forward_open:'转发建立',forward_bridge:'转发桥接',http_probe:'HTTP 探测',unknown:'未知'};
 const historyOutcome={start:'开始',ready:'就绪',failed:'失败',timeout:'超时',unavailable:'不可用',reconnecting:'重连中',waiting:'等待',rejected:'拒绝',packet_loss:'丢包',closed:'已关闭',direct:'直连',relay:'中继',queued:'排队',cancelled:'取消',unknown:'未知'};
 const historyCause={lookup_timeout:'查询超时',punch_timeout:'打洞超时',incoming_timeout:'接入超时',identity_failed:'身份校验失败',protocol_rejected:'协议拒绝',negotiation_timeout:'协商超时',authorization_failed:'认证失败',authorization_unconfigured:'未配置认证',connection_lost:'连接丢失',local_close:'本机关闭',peer_close:'对端关闭',transport_error:'传输错误',idle_timeout:'空闲超时',no_path:'无可用路径'};
 Object.assign(historyCause,{unknown_service:'服务未发布或不可见',service_busy:'远端并发已满',target_unavailable:'远端目标不可达',service_timeout:'服务请求超时',service_unauthorized:'无服务访问权限',service_unsupported:'服务协议或能力不支持',service_invalid_request:'服务请求无效',service_internal:'远端服务内部错误'});
@@ -1586,6 +1586,7 @@ function formatRtt(value){return value>=1000?(value/1000).toFixed(1)+' ms':value
 function historyMetricsText(metrics={}){
  const parts=[];
  if(metrics.family)parts.push(metrics.family==='ipv6'?'IPv6':'IPv4');
+ if(metrics.httpStatus!==undefined)parts.push('HTTP '+metrics.httpStatus);
  if(metrics.elapsedMs!==undefined)parts.push('耗时 '+metrics.elapsedMs+' ms');
  if(metrics.route!==undefined)parts.push('路径 #'+metrics.route);
  if(metrics.count!==undefined)parts.push('数量 '+metrics.count);
@@ -1780,6 +1781,7 @@ function sanitizeHistoryEntry(value){
  if(value.metrics&&typeof value.metrics==='object'){
   for(const key of historyNumericMetrics){const number=safeInt(value.metrics[key]);if(number!==null)metrics[key]=number}
   const osError=integer(value.metrics.osError);if(osError!==null)metrics.osError=osError;
+  const status=safeInt(value.metrics.httpStatus);if(status>=200&&status<=599)metrics.httpStatus=status;
   for(const key of historyBooleanMetrics)if(typeof value.metrics[key]==='boolean')metrics[key]=value.metrics[key];
   if(typeof value.metrics.cause==='string'&&Object.hasOwn(historyCause,value.metrics.cause))metrics.cause=value.metrics.cause;
   if(['ipv4','ipv6'].includes(value.metrics.family))metrics.family=value.metrics.family;
@@ -1851,6 +1853,7 @@ function exportHistoryEntry(entry){
  const metrics={};
  for(const key of historyNumericMetrics)if(entry.metrics[key]!==undefined)metrics[key]=entry.metrics[key];
  if(entry.metrics.osError!==undefined)metrics.osError=entry.metrics.osError;
+ if(entry.metrics.httpStatus!==undefined)metrics.httpStatus=entry.metrics.httpStatus;
  for(const key of historyBooleanMetrics)if(entry.metrics[key]!==undefined)metrics[key]=entry.metrics[key];
  if(entry.metrics.cause!==undefined)metrics.cause=entry.metrics.cause;
  if(entry.metrics.family!==undefined)metrics.family=entry.metrics.family;

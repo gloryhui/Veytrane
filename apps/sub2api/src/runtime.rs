@@ -8,6 +8,7 @@ use crate::node::core::config::{AllowedForwardTarget, TunnelRule};
 use crate::node::core::control;
 use crate::node::core::remote_auth::{RemoteVerifier, SecretPassword};
 use crate::storage::permissions as private_access;
+use crate::transport::diagnostic::history::{Metrics, Outcome, Stage, note, transport_generation};
 use crate::{
     identity::{Identity, NodeId},
     instance_lock::InstanceLock,
@@ -19,7 +20,7 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 pub const LOCAL_URL: &str = "http://127.0.0.1:18081/";
 const LISTEN: &str = "127.0.0.1:18081";
@@ -259,7 +260,7 @@ pub async fn run_client(embedded_profile: &str) -> io::Result<()> {
         tokio::pin!(recovery);
         let mut interval = tokio::time::interval(Duration::from_secs(3));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut ready_before = false;
+        let mut previous = None;
         let started = Instant::now();
         let mut watchdog = crate::node::products::recovery::ClientRecovery::default();
         let mut directory_tick = Instant::now() - Duration::from_secs(15);
@@ -273,6 +274,7 @@ pub async fn run_client(embedded_profile: &str) -> io::Result<()> {
                     if waiting.borrow().is_some() {
                         println!("专用接入节点尚未上线，上线后自动连接。");
                         watchdog = super::recovery::ClientRecovery::default();
+                        previous = None;
                     }
                     interval.reset_immediately();
                 }
@@ -286,31 +288,40 @@ pub async fn run_client(embedded_profile: &str) -> io::Result<()> {
                 },
                 _ = interval.tick() => {
                     if waiting.borrow().is_some() { continue; }
-                    // Healthy QUIC sessions do not need a new signaling pairing
-                    // every readiness poll. Retry only when the peer is absent.
-                    let peer_ready = connection_updates.borrow().as_ref().is_some_and(|c| c.close_reason().is_none());
-                    if !peer_ready {
+                    let connection = connection_updates.borrow().clone()
+                        .filter(|connection| connection.close_reason().is_none());
+                    let Some(connection) = connection else {
                         let _ = control.request_peer_connection(peer);
+                        if previous.take().is_some() {
+                            println!("设备通道中断，正在自动重连…");
+                        }
+                        if let Some(reason) = watchdog.sample(started.elapsed(), false, false, None) {
+                            println!("自动恢复：{reason}。");
+                            break true;
+                        }
+                        continue;
+                    };
+                    let probe_started = Instant::now();
+                    let probe = http_probe(LISTEN).await;
+                    if connection.close_reason().is_some() || connection_updates.has_changed().unwrap_or(true) {
+                        continue;
                     }
-                    let ready = peer_ready && http_ready().await;
-                    let directory = if peer_ready && !ready && directory_tick.elapsed() >= Duration::from_secs(15) {
-                        directory_tick=Instant::now();
-                        let result=tokio::time::timeout(Duration::from_secs(3),control.list_services(peer)).await;
-                        let accessible=matches!(result,Ok(Ok(ref entries)) if entries.iter().any(|s|s.id==SERVICE));
-                        if accessible {println!("设备通道正常，等待 Ubuntu 上的 Sub2API 服务响应…");}
+                    let generation = transport_generation(peer, connection.stable_id());
+                    if previous != Some((generation, probe)) {
+                        probe.report(peer, generation, probe_started.elapsed());
+                        previous = Some((generation, probe));
+                    }
+                    let directory = if !probe.responded() && directory_tick.elapsed() >= Duration::from_secs(15) {
+                        directory_tick = Instant::now();
+                        let result = tokio::time::timeout(Duration::from_secs(3), control.list_services(peer)).await;
+                        let accessible = matches!(result, Ok(Ok(ref entries)) if entries.iter().any(|entry| entry.id == SERVICE));
                         Some(accessible)
-                    } else {None};
-                    if let Some(reason)=watchdog.sample(started.elapsed(),peer_ready,ready,directory) {
+                    } else { None };
+                    if let Some(reason) = watchdog.sample(started.elapsed(), true, probe.responded(), directory) {
                         println!("自动恢复：{reason}。");
                         break true;
                     }
-                    if ready && !ready_before {
-                        println!("Sub2API 已连接：{LOCAL_URL}");
-                    } else if !ready && ready_before {
-                        println!("连接中断，正在自动重连…");
-                    }
-                    ready_before = ready;
-                    if ready && !opened {
+                    if probe.ready() && !opened {
                         if open_browser().is_err() { println!("请在浏览器打开：{LOCAL_URL}"); }
                         opened = true;
                     }
@@ -330,17 +341,106 @@ pub async fn run_client(embedded_profile: &str) -> io::Result<()> {
     }
 }
 
-async fn http_ready() -> bool {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        let mut tcp = tokio::net::TcpStream::connect(LISTEN).await?;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HttpProbe {
+    Unavailable,
+    Timeout,
+    Invalid,
+    Response(u16),
+}
+
+impl HttpProbe {
+    fn responded(self) -> bool {
+        matches!(self, Self::Response(_))
+    }
+
+    fn ready(self) -> bool {
+        matches!(self, Self::Response(200..=299 | 301..=303 | 307 | 308))
+    }
+
+    fn parse(line: &[u8]) -> Self {
+        let Some(status) = line
+            .strip_suffix(b"\r\n")
+            .and_then(|line| {
+                line.strip_prefix(b"HTTP/1.1 ")
+                    .or_else(|| line.strip_prefix(b"HTTP/1.0 "))
+            })
+            .and_then(|rest| rest.split(|byte| *byte == b' ').next())
+            .filter(|code| code.len() == 3 && code.iter().all(u8::is_ascii_digit))
+            .and_then(|code| std::str::from_utf8(code).ok()?.parse::<u16>().ok())
+            .filter(|code| (200..=599).contains(code))
+        else {
+            return Self::Invalid;
+        };
+        Self::Response(status)
+    }
+
+    fn report(self, peer: NodeId, generation: Option<u64>, elapsed: Duration) {
+        let outcome = match self {
+            Self::Response(code) if self.ready() => {
+                println!("Sub2API 已就绪（HTTP {code}）：{LOCAL_URL}");
+                Outcome::Ready
+            }
+            Self::Response(401) => {
+                println!("Sub2API 需要身份验证（HTTP 401）：{LOCAL_URL}");
+                Outcome::Rejected
+            }
+            Self::Response(403) => {
+                println!("Sub2API 拒绝访问（HTTP 403）。");
+                Outcome::Rejected
+            }
+            Self::Response(code) => {
+                println!("Sub2API 暂未就绪（HTTP {code}），等待服务恢复…");
+                Outcome::Failed
+            }
+            Self::Invalid => {
+                println!("Sub2API 返回的 HTTP 状态行无效。");
+                Outcome::Failed
+            }
+            Self::Timeout => {
+                println!("Sub2API 响应超时，正在重试…");
+                Outcome::Timeout
+            }
+            Self::Unavailable => {
+                println!("设备通道已连接，等待 Sub2API 服务响应…");
+                Outcome::Unavailable
+            }
+        };
+        note(
+            Some(peer),
+            generation,
+            Stage::HttpProbe,
+            outcome,
+            Metrics {
+                http_status: match self {
+                    Self::Response(code) => Some(code),
+                    _ => None,
+                },
+                elapsed_ms: Some(elapsed.as_millis() as u64),
+                ..Default::default()
+            },
+        );
+    }
+}
+
+async fn http_probe(address: &str) -> HttpProbe {
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut tcp = tokio::net::TcpStream::connect(address).await?;
         tcp.write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1:18081\r\nConnection: close\r\n\r\n")
             .await?;
-        let mut bytes = [0; 12];
-        tcp.read_exact(&mut bytes).await?;
-        Ok::<_, io::Error>(bytes.starts_with(b"HTTP/1."))
+        let mut line = Vec::new();
+        let mut reader = BufReader::new(tcp.take(1024));
+        if reader.read_until(b'\n', &mut line).await? == 0 {
+            return Ok(HttpProbe::Unavailable);
+        }
+        Ok::<_, io::Error>(HttpProbe::parse(&line))
     })
-    .await
-    .is_ok_and(|r| r.unwrap_or(false))
+    .await;
+    match result {
+        Ok(Ok(probe)) => probe,
+        Ok(Err(_)) => HttpProbe::Unavailable,
+        Err(_) => HttpProbe::Timeout,
+    }
 }
 
 fn open_browser() -> io::Result<()> {
@@ -367,6 +467,64 @@ fn open_browser() -> io::Result<()> {
 mod tests {
     use super::*;
     use crate::node::core::control::{NodeSnapshot, PeerSnapshot};
+
+    #[test]
+    fn http_probe_requires_a_complete_final_status() {
+        for line in [
+            &b"HTTP/1.1 200"[..],
+            b"HTTP/1.1 2000 OK\r\n",
+            b"HTTP/1.2 200 OK\r\n",
+            b"HTTP/1.1 +20 OK\r\n",
+            b"HTTP/1.1 100 Continue\r\n",
+            b"HTTP/1.1 600 Invalid\r\n",
+            b"HTTP/1.0 200 OK\n",
+        ] {
+            assert_eq!(HttpProbe::parse(line), HttpProbe::Invalid);
+        }
+        assert!(!HttpProbe::Invalid.responded());
+        assert!(!HttpProbe::Timeout.ready());
+        assert!(!HttpProbe::Unavailable.responded());
+    }
+
+    #[tokio::test]
+    async fn http_probe_separates_page_readiness_from_transport_health() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        for (code, ready) in [
+            (200, true),
+            (302, true),
+            (308, true),
+            (304, false),
+            (401, false),
+            (403, false),
+            (404, false),
+            (500, false),
+            (503, false),
+        ] {
+            let serve = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 256];
+                assert!(stream.read(&mut request).await.unwrap() > 0);
+                stream.write_all(b"HTTP/1.0 ").await.unwrap();
+                let response = format!("{code} Test\r\nConnection: close\r\n\r\n");
+                stream.write_all(response.as_bytes()).await.unwrap();
+            };
+            let (probe, ()) = tokio::join!(http_probe(&address), serve);
+            assert_eq!(probe, HttpProbe::Response(code));
+            assert!(probe.responded());
+            assert_eq!(probe.ready(), ready);
+        }
+        let serve = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 256];
+            assert!(stream.read(&mut request).await.unwrap() > 0);
+            stream.write_all(b"HTTP/1.1 200 ").await.unwrap();
+            stream.write_all(&[b'a'; 1024]).await.unwrap();
+            stream.write_all(b"\r\n").await.unwrap();
+        };
+        let (probe, ()) = tokio::join!(http_probe(&address), serve);
+        assert_eq!(probe, HttpProbe::Invalid);
+    }
 
     #[test]
     fn profile_cannot_select_ports_targets_or_management_features() {

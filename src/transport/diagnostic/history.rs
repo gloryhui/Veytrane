@@ -65,6 +65,7 @@ pub(crate) enum Stage {
     ForwardWait,
     ForwardOpen,
     ForwardBridge,
+    HttpProbe,
     Overflow,
 }
 
@@ -133,6 +134,8 @@ pub(crate) struct Metrics {
     pub outbound: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub route: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
