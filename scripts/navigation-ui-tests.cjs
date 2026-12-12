@@ -11,7 +11,28 @@ const navigation=JSON.parse(html.match(/<script id="navigation-data" type="appli
 const intervals=new Map(),errors=[],passed=[];
 let nextTimer=1,focused=true,hidden=false,stateReads=0,lastPreview=null,catalogReads=0,holdCatalog=false,releaseCatalog=null,previewError=false,allowApplyFixture=false,apiCalls=0;
 const peers=[...new Set(navigation.services.filter(s=>s.remote).map(s=>s.peerNodeId))];
-const normalNodes=peers.map((id,n)=>({id,label:n?'Windows':'Ubuntu',phase:'connected',rttMs:10,mappings:1}));
+const peerKeys=new Map(peers.map((id,n)=>[id,81001+n]));
+const fixturePrivateMarker='fixture-'+'only-sensitive';
+const normalNodes=peers.map((id,n)=>({id,label:n?'Windows':'Ubuntu',peerKey:peerKeys.get(id),phase:'connected',rttMs:10,mappings:1}));
+const diagnosticNow=Date.now();
+const liveLogEntries=[
+ {id:2,timestampMs:diagnosticNow-1000,peer:peers[0],peerKey:peerKeys.get(peers[0]),generation:2,connectionId:1234567897002,level:'info',message:'实时消息 A'},
+ {id:1,timestampMs:diagnosticNow-2000,peer:peers[1],peerKey:peerKeys.get(peers[1]),generation:1,connectionId:7001,level:'warn',message:'实时消息 B'}
+];
+const historyPageOne=[
+ {id:9,timestampMs:diagnosticNow-1000,peer:peerKeys.get(peers[0]),generation:3,connectionId:709,stage:'forward_bridge',outcome:'ready',metrics:{rule:12,inbound:true,outbound:true,tls:true,relayConfigured:false,elapsedMs:42,rttUs:1250},message:'fixture-message',path:'/fixture-path'},
+ {id:8,timestampMs:diagnosticNow-2000,peer:peerKeys.get(peers[1]),generation:2,connectionId:708,stage:'forward_wait',outcome:'waiting',metrics:{rule:4,cause:'no_path'}},
+ {id:7,timestampMs:diagnosticNow-3600000,peer:peerKeys.get(peers[0]),generation:2,connectionId:707,stage:'listener',outcome:'failed',metrics:{osError:-1,cause:'incoming_timeout',ipv4:2,ipv6:1,mtu:1200,lostPackets:1,sentPackets:5,address:fixturePrivateMarker,password:fixturePrivateMarker}},
+ {id:6,timestampMs:diagnosticNow-4000,peer:null,generation:null,connectionId:null,stage:'overflow',outcome:'failed',metrics:{count:2}},
+ {id:5,timestampMs:diagnosticNow-5000,peer:peerKeys.get(peers[0]),generation:1,connectionId:705,stage:'negotiation',outcome:'timeout',metrics:{elapsedMs:1500,cause:'negotiation_timeout'}}
+];
+const historyPageTwo=[
+ {id:4,timestampMs:diagnosticNow-1200000,peer:peerKeys.get(peers[1]),generation:1,connectionId:704,stage:'authorization',outcome:'rejected',metrics:{cause:'authorization_failed',token:fixturePrivateMarker}},
+ {id:3,timestampMs:diagnosticNow-1300000,peer:peerKeys.get(peers[0]),generation:1,connectionId:703,stage:'forward_open',outcome:'start',metrics:{route:2,rule:9,relayConfigured:true}},
+ {id:2,timestampMs:diagnosticNow-1400000,peer:peerKeys.get(peers[1]),generation:1,connectionId:702,stage:'heartbeat',outcome:'ready',metrics:{rttUs:850}},
+ {id:1,timestampMs:diagnosticNow-1500000,peer:peerKeys.get(peers[0]),generation:1,connectionId:null,stage:'forward_bridge',outcome:'closed',metrics:{cause:'peer_close'}}
+];
+let logRequests=0,captureCalls=[],historyCalls=[],captureFixture={active:false,remainingSeconds:0,dropped:0,file:null};
 let activeNavigation=navigation,activeNodes=normalNodes;
 const consoleSink=new VirtualConsole();
 consoleSink.on('jsdomError',e=>{if(e.type==='unhandled-exception'||/Uncaught/.test(e.message))errors.push(e)});
@@ -35,6 +56,24 @@ const dom=new JSDOM(html,{url:'http://127.0.0.1:3001/',runScripts:'dangerously',
    return previewError?{ok:false,status:400,json:async()=>({error:{code:'validation',message:'测试：本机端口已被占用'}})}:{ok:true,status:200,json:async()=>({result:{plan:'preview-only',changes:['Preview only'],warnings:[]}})};
   }
   if(url==='/api/navigation/apply'&&allowApplyFixture)return {ok:true,status:200,json:async()=>({result:{message:'Fixture save complete',warnings:[]}})};
+  if(url==='/api/navigation/logs'){
+   logRequests++;
+   return {ok:true,status:200,json:async()=>({result:{epoch:'a'.repeat(32),cursor:2,gap:false,more:false,entries:liveLogEntries,capture:{...captureFixture},history:{failed:false,dropped:2}}})};
+  }
+  if(url==='/api/navigation/diagnostic_history'){
+   const body=JSON.parse(options.body);historyCalls.push(body);
+   return {ok:true,status:200,json:async()=>({result:{entries:body.before?historyPageTwo:historyPageOne,more:!body.before,...(body.before?{}:{capture:{...captureFixture},history:{failed:false,dropped:0}})}})};
+  }
+  if(url==='/api/navigation/start_diagnostics'){
+   const body=JSON.parse(options.body);captureCalls.push(['start',body]);
+   captureFixture={active:true,remainingSeconds:body.seconds,dropped:0,file:'capture-fixture.jsonl'};
+   return {ok:true,status:200,json:async()=>({result:{...captureFixture}})};
+  }
+  if(url==='/api/navigation/stop_diagnostics'){
+   const body=JSON.parse(options.body);captureCalls.push(['stop',body]);
+   captureFixture={active:false,remainingSeconds:0,dropped:1,file:null};
+   return {ok:true,status:200,json:async()=>({result:{...captureFixture}})};
+  }
   assert.equal(url,'/api/navigation/state','DOM checks must never issue a mutation');
   stateReads++;
   return {ok:true,status:200,json:async()=>({result:{navigation:activeNavigation,revision:28,checkedAt:new Date(Date.UTC(2026,10,7,9,0,stateReads)).toISOString(),agent:{available:true,running:true,activeStreams:3,diagnostics:Array(32).fill('信令心跳已确认'),signal:'online'},rules:activeNavigation.services.filter(s=>s.remote).map(s=>({id:s.id,listening:true,peer_ready:true})),nodes:activeNodes,remoteConfigAvailable:false,errors:[],history:[]}})};
@@ -42,7 +81,7 @@ const dom=new JSDOM(html,{url:'http://127.0.0.1:3001/',runScripts:'dangerously',
 }});
 const {window}=dom,document=window.document;
 const ui=id=>document.getElementById(id);
-async function flush(){for(let i=0;i<4;i++)await new Promise(resolve=>setImmediate(resolve))}
+async function flush(){for(let i=0;i<8;i++)await new Promise(resolve=>setImmediate(resolve))}
 async function check(name,fn){await fn();assert.equal(errors.length,0,errors.map(e=>e.message).join('\n'));passed.push(name);console.log('PASS '+name)}
 function enable(){focused=true;hidden=false;ui('manage-monitor').checked=true;ui('manage-monitor').dispatchEvent(new window.Event('change',{bubbles:true}));assert.equal(ui('manage-monitor').checked,true);assert.equal(intervals.size,1);return [...intervals.values()][0].fn}
 function assertStopped(){assert.equal(ui('manage-monitor').checked,false);assert.equal(intervals.size,0)}
@@ -475,6 +514,88 @@ async function hostScenario({name,host,hostSource,bootstrapHost=null,assertEdita
   await check('activity stays collapsed until requested',()=>{assert.equal(ui('manage-activity').hidden,true);assert.equal(ui('manage-activity-toggle').getAttribute('aria-expanded'),'false');ui('manage-activity-toggle').click();assert.equal(ui('manage-activity').hidden,false);ui('manage-activity-toggle').click();assert.equal(ui('manage-activity').hidden,true)});
   await check('diagnostic repeats are consolidated',()=>{assert.equal(ui('manage-diagnostics').textContent,'信令心跳已确认（32 次）')});
   await check('activity tabs expose only the selected view',()=>{ui('activity-diagnostics-tab').click();assert.equal(ui('activity-history-panel').hidden,true);assert.equal(ui('activity-diagnostics-panel').hidden,false);assert.equal(ui('activity-diagnostics-tab').getAttribute('aria-selected'),'true');ui('activity-history-tab').click()});
+  await check('diagnostic capture uses the selected duration and reports start and stop',async()=>{
+   if(ui('manage-activity').hidden)ui('manage-activity-toggle').click();
+   ui('activity-logs-tab').click();await flush();
+   assert.ok(logRequests>0);
+   assert.match(ui('live-log-output').textContent,/Ubuntu/);
+   assert.match(ui('live-log-output').textContent,/连接 #1234567897002/);
+   assert.doesNotMatch(ui('live-log-output').textContent,new RegExp(String(peerKeys.get(peers[0]))));
+   assert.match(ui('diagnostic-capture-status').textContent,/历史丢弃 2 条/);
+   assert.equal(ui('diagnostic-seconds').value,'90');
+   ui('diagnostic-seconds').value='300';
+   const starts=captureCalls.filter(([kind])=>kind==='start').length;
+   ui('diagnostic-start').click();ui('diagnostic-start').click();await flush();
+   assert.equal(captureCalls.filter(([kind])=>kind==='start').length,starts+1);
+   assert.deepEqual(captureCalls.at(-1),['start',{seconds:300}]);
+   assert.match(ui('diagnostic-capture-status').textContent,/采集中/);
+   assert.equal(ui('diagnostic-start').disabled,true);
+   assert.equal(ui('diagnostic-stop').disabled,false);
+   ui('diagnostic-stop').click();await flush();
+   assert.deepEqual(captureCalls.at(-1),['stop',{}]);
+   assert.match(ui('diagnostic-capture-status').textContent,/已结束.*diagnostics\/capture-fixture\.jsonl/);
+   assert.equal(ui('diagnostic-stop').disabled,true);
+  });
+  await check('history serially loads all pages and maps peer keys only in the local UI',async()=>{
+   const before=historyCalls.length;
+   ui('log-view-history').click();await flush();
+   assert.deepEqual(historyCalls.slice(before),[{}, {before:5}]);
+   assert.doesNotMatch(ui('diagnostic-capture-status').textContent,/历史丢弃/);
+   assert.equal(ui('history-rows').querySelectorAll('tr').length,9);
+   assert.match(ui('diagnostic-history-status').textContent,/已加载 9 条/);
+   assert.match(ui('history-rows').textContent,/Ubuntu/);
+   assert.doesNotMatch(ui('history-rows').textContent,new RegExp(String(peerKeys.get(peers[0]))));
+   for(const text of ['转发桥接','就绪','耗时 42 ms','RTT 1.3 ms','映射 #12','入站 是','系统错误 -1','原因 接入超时'])assert.match(ui('history-rows').textContent,new RegExp(text));
+  });
+  await check('history filters cover device, time, connection and anomalies across loaded pages',async()=>{
+   const rows=()=>ui('history-rows').querySelectorAll('tr').length;
+   ui('history-peer').value=String(peerKeys.get(peers[0]));ui('history-peer').dispatchEvent(new window.Event('change',{bubbles:true}));assert.equal(rows(),5);
+   ui('history-peer').value='';ui('history-peer').dispatchEvent(new window.Event('change',{bubbles:true}));
+   ui('history-range').value='15m';ui('history-range').dispatchEvent(new window.Event('change',{bubbles:true}));assert.equal(rows(),4);
+   ui('history-range').value='all';ui('history-range').dispatchEvent(new window.Event('change',{bubbles:true}));
+   ui('history-connection').value='705';ui('history-connection').dispatchEvent(new window.Event('input',{bubbles:true}));assert.equal(rows(),1);
+   ui('history-connection').value='';ui('history-connection').dispatchEvent(new window.Event('input',{bubbles:true}));
+   ui('history-anomaly').checked=true;ui('history-anomaly').dispatchEvent(new window.Event('change',{bubbles:true}));assert.equal(rows(),6);
+   ui('history-peer').value=String(peerKeys.get(peers[0]));ui('history-peer').dispatchEvent(new window.Event('change',{bubbles:true}));assert.equal(rows(),3);
+  });
+  await check('filtered history export contains only the diagnostic whitelist',async()=>{
+   ui('history-anomaly').checked=false;ui('history-anomaly').dispatchEvent(new window.Event('change',{bubbles:true}));
+   let exportedText='',download='';
+   const create=window.URL.createObjectURL,revoke=window.URL.revokeObjectURL,anchorClick=window.HTMLAnchorElement.prototype.click,BlobClass=window.Blob;
+   window.URL.createObjectURL=()=> 'blob:fixture';window.URL.revokeObjectURL=()=>{};
+   window.Blob=function(parts,options){exportedText=parts.join('');return new BlobClass(parts,options)};window.Blob.prototype=BlobClass.prototype;
+   window.HTMLAnchorElement.prototype.click=function(){download=this.download};
+   try{ui('history-export').click();await flush()}finally{window.URL.createObjectURL=create;window.URL.revokeObjectURL=revoke;window.HTMLAnchorElement.prototype.click=anchorClick;window.Blob=BlobClass}
+   assert.equal(download,'veytrane-diagnostic-history.json');
+   const data=JSON.parse(exportedText),keys=['connectionId','generation','id','metrics','outcome','peer','stage','timestampMs'],metrics=new Set(['elapsedMs','route','count','osError','ipv4','ipv6','rttUs','mtu','lostPackets','sentPackets','rule','inbound','outbound','tls','relayConfigured','cause']);
+   assert.equal(data.length,5);
+   for(const entry of data){assert.deepEqual(Object.keys(entry).sort(),keys);for(const key of Object.keys(entry.metrics))assert.ok(metrics.has(key),key);assert.ok(entry.peer===null||Number.isSafeInteger(entry.peer))}
+   assert.equal(data.find(entry=>entry.id===7).metrics.osError,-1);
+   assert.equal(data.find(entry=>entry.id===9).metrics.rule,12);
+   assert.doesNotMatch(JSON.stringify(data),/only-sensitive|Ubuntu|Windows/);
+   assert.match(ui('diagnostic-history-status').textContent,/已导出 5 条/);
+  });
+  await check('history refresh and reopen replace stale data while hidden or blurred views stop loading',async()=>{
+   historyPageOne[0].metrics.elapsedMs=77;
+   let before=historyCalls.length;
+   ui('history-refresh').click();await flush();
+   assert.deepEqual(historyCalls.slice(before),[{}, {before:5}]);
+   assert.match(ui('history-rows').textContent,/耗时 77 ms/);
+   historyPageOne[0].metrics.elapsedMs=66;
+   before=historyCalls.length;
+   ui('log-view-live').click();ui('log-view-history').click();await flush();
+   assert.deepEqual(historyCalls.slice(before),[{}, {before:5}]);
+   assert.match(ui('history-rows').textContent,/耗时 66 ms/);
+   const settled=historyCalls.length;
+   hidden=true;document.dispatchEvent(new window.Event('visibilitychange'));ui('history-refresh').click();await flush();
+   assert.equal(historyCalls.length,settled);
+   hidden=false;focused=false;window.dispatchEvent(new window.Event('blur'));ui('history-refresh').click();await flush();
+   assert.equal(historyCalls.length,settled);
+   focused=true;window.dispatchEvent(new window.Event('focus'));assert.equal(historyCalls.length,settled);
+   historyPageOne[0].metrics.elapsedMs=42;
+   ui('activity-history-tab').click();
+   if(!ui('manage-activity').hidden)ui('manage-activity-toggle').click();
+  });
   await check('reconnect controls stay beside their own node',()=>{assert.equal(document.querySelectorAll('.node-signal [data-reconnect]').length,peers.length);for(const b of document.querySelectorAll('[data-reconnect]'))assert.ok(b.closest('.node-signal').querySelector('.node-info strong'))});
   await check('device phases display the complete connection progression',async()=>{
    const phases=[['pending','等待信令匹配'],['punching','打洞中'],['authenticating','建立连接中'],['negotiating','协商中'],['authorization_pending','认证中'],['connected','已连接'],['failed','连接失败'],['disconnected','未连接']];

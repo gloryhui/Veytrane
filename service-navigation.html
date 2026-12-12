@@ -115,6 +115,24 @@ body,.top,.node-status-list,.grid,.node-grid .card,.activity-panel,.menu-panel,.
 .live-log-entry time{color:var(--text-muted)}
 .live-log-warn{color:var(--warning)}
 .live-log-error{color:var(--danger)}
+.log-view-tabs{display:flex;gap:16px;border-bottom:1px solid var(--border);margin-top:8px}
+.log-view-tabs button{min-height:34px;padding:8px 0 7px;border-bottom:2px solid transparent;color:var(--text-muted);font-size:12px}
+.log-view-tabs button[aria-selected=true]{color:var(--accent);border-bottom-color:var(--accent)}
+.diagnostic-capture{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 0 0}
+.diagnostic-capture .live-log-status{margin:0}
+.diagnostic-capture select{min-height:34px;border:1px solid var(--input-border);border-radius:6px;background:var(--surface);color:var(--text-body);padding:4px 9px;font:inherit}
+.capture-note{font-size:12px;color:var(--text-muted)}
+.history-check{display:inline-flex;align-items:center;gap:5px;color:var(--text-muted);font-size:12px;white-space:nowrap}
+.history-check input{accent-color:var(--accent)}
+.history-table-wrap{max-height:23rem;overflow:auto;border:1px solid var(--border);border-radius:8px;background:var(--surface)}
+.history-table{width:100%;border-collapse:collapse;font-size:12px}
+.history-table th,.history-table td{padding:7px 9px;text-align:left;vertical-align:top;border-bottom:1px solid var(--border)}
+.history-table th{position:sticky;top:0;z-index:1;background:var(--surface-subtle);font-weight:500;color:var(--text-muted)}
+.history-table tr:last-child td{border-bottom:0}
+.history-table td{overflow-wrap:anywhere}
+.history-table time,.history-connection{font-variant-numeric:tabular-nums;white-space:nowrap}
+.history-anomaly td{color:var(--danger)}
+.history-empty td{text-align:center;color:var(--text-muted);padding:24px 10px}
 </style>
 </head>
 <body>
@@ -130,20 +148,61 @@ body,.top,.node-status-list,.grid,.node-grid .card,.activity-panel,.menu-panel,.
   <div class="activity-tabs" role="tablist" aria-label="活动与诊断">
    <button id="activity-history-tab" role="tab" aria-selected="true" aria-controls="activity-history-panel">操作记录</button>
    <button id="activity-diagnostics-tab" role="tab" aria-selected="false" aria-controls="activity-diagnostics-panel" tabindex="-1">节点诊断</button>
-   <button id="activity-logs-tab" role="tab" aria-selected="false" aria-controls="activity-logs-panel" tabindex="-1">实时日志</button>
+   <button id="activity-logs-tab" role="tab" aria-selected="false" aria-controls="activity-logs-panel" tabindex="-1">诊断日志</button>
   </div>
   <div id="activity-history-panel" class="activity-body" role="tabpanel" aria-labelledby="activity-history-tab"><ol class="operation-history" id="manage-history"></ol></div>
   <div id="activity-diagnostics-panel" class="activity-body" role="tabpanel" aria-labelledby="activity-diagnostics-tab" hidden><pre class="diagnostics" id="manage-diagnostics"></pre></div>
   <div id="activity-logs-panel" class="activity-body live-log-panel" role="tabpanel" aria-labelledby="activity-logs-tab" hidden>
-   <div class="live-log-tools">
-    <select id="live-log-peer" aria-label="日志设备"><option value="">全部节点</option></select>
-    <input id="live-log-search" type="search" aria-label="搜索日志" placeholder="搜索日志">
-    <button id="live-log-pause" type="button" class="button subtle">暂停</button>
-    <button id="live-log-copy" type="button" class="button subtle" disabled>复制</button>
-    <span class="live-log-status">UTC+8</span>
+   <div class="log-view-tabs" role="tablist" aria-label="诊断日志视图">
+    <button id="log-view-live" role="tab" aria-selected="true" aria-controls="log-view-live-panel">实时</button>
+    <button id="log-view-history" role="tab" aria-selected="false" aria-controls="log-view-history-panel" tabindex="-1">历史</button>
    </div>
-   <span class="live-log-status" id="live-log-status" role="status"></span>
-   <pre class="live-log-output" id="live-log-output" tabindex="0" aria-label="节点日志，时间为 UTC+8"></pre>
+   <div class="diagnostic-capture" role="group" aria-label="网络诊断采集">
+    <button id="diagnostic-start" type="button" class="button subtle">开始采集</button>
+    <button id="diagnostic-stop" type="button" class="button subtle" disabled>停止</button>
+    <select id="diagnostic-seconds" aria-label="采集时长">
+     <option value="90">90 秒</option>
+     <option value="300">5 分钟</option>
+     <option value="900">15 分钟</option>
+     <option value="3600">60 分钟</option>
+    </select>
+    <span class="live-log-status" id="diagnostic-capture-status" role="status">未采集</span>
+    <span class="capture-note">私有采集含 IP 与设备 ID。</span>
+   </div>
+   <div id="log-view-live-panel" role="tabpanel" aria-labelledby="log-view-live">
+    <div class="live-log-tools">
+     <select id="live-log-peer" aria-label="日志设备"><option value="">全部节点</option></select>
+     <input id="live-log-search" type="search" aria-label="搜索日志" placeholder="搜索日志">
+     <button id="live-log-pause" type="button" class="button subtle">暂停</button>
+     <button id="live-log-copy" type="button" class="button subtle" disabled>复制</button>
+     <span class="live-log-status">UTC+8</span>
+    </div>
+    <span class="live-log-status" id="live-log-status" role="status"></span>
+    <pre class="live-log-output" id="live-log-output" tabindex="0" aria-label="节点日志，时间为 UTC+8"></pre>
+   </div>
+   <div id="log-view-history-panel" role="tabpanel" aria-labelledby="log-view-history" hidden>
+    <div class="live-log-tools history-tools">
+     <select id="history-peer" aria-label="诊断设备"><option value="">全部设备</option></select>
+     <select id="history-range" aria-label="时间范围">
+      <option value="all">全部时间</option>
+      <option value="15m">15 分钟</option>
+      <option value="1h">1 小时</option>
+      <option value="24h">24 小时</option>
+      <option value="7d">7 天</option>
+     </select>
+     <input id="history-connection" type="search" inputmode="numeric" aria-label="连接编号" placeholder="连接编号">
+     <label class="history-check"><input id="history-anomaly" type="checkbox">仅异常</label>
+     <button id="history-refresh" type="button" class="button subtle">刷新</button>
+     <button id="history-export" type="button" class="button subtle" disabled>导出 JSON</button>
+    </div>
+    <span class="live-log-status" id="diagnostic-history-status" role="status"></span>
+    <div class="history-table-wrap">
+     <table class="history-table">
+      <thead><tr><th>时间（UTC+8）</th><th>设备</th><th>阶段</th><th>结果</th><th>连接</th><th>指标</th></tr></thead>
+      <tbody id="history-rows"></tbody>
+     </table>
+    </div>
+   </div>
   </div>
  </div>
  <p class="manage-message" id="manage-message" role="status" aria-live="polite"></p><button id="manage-resolved" hidden>已核对状态，继续操作</button>
@@ -1485,29 +1544,76 @@ ui('manage-restart').onclick=()=>{ui('management-tools').open=false;ask('重启 
 const originalControls=updateControls;updateControls=function(){originalControls();root.querySelectorAll('[data-reconnect]').forEach(b=>b.disabled=busy||pending())};
 const activityTabs=['history','diagnostics','logs'];
 const logLevel={info:'信息',warn:'警告',error:'错误'};
+const historyStage={network:'网络',udp_bind:'UDP 绑定',stun_dns:'STUN DNS',stun_probe:'STUN 探测',candidates:'候选地址',signal:'信令',signal_dns:'信令 DNS',signal_tcp:'信令 TCP',signal_tls:'信令 TLS',register:'注册',heartbeat:'心跳',lookup:'查找',punch:'打洞',udp_send:'UDP 发送',udp_receive:'UDP 接收',dial:'拨号',accept:'接入',relay:'中继',identity:'身份',negotiation:'协商',hello_sent:'Hello 已发送',hello_received:'Hello 已接收',ready_sent:'Ready 已发送',ready_received:'Ready 已接收',authorization:'认证',session:'会话',transport:'传输',port_rotation:'端口轮换',republish:'重新发布',recovery:'恢复',tunnel:'隧道',overflow:'溢出',listener:'监听',forward_wait:'等待转发',forward_open:'转发建立',forward_bridge:'转发桥接',unknown:'未知'};
+const historyOutcome={start:'开始',ready:'就绪',failed:'失败',timeout:'超时',unavailable:'不可用',reconnecting:'重连中',waiting:'等待',rejected:'拒绝',packet_loss:'丢包',closed:'已关闭',direct:'直连',relay:'中继',queued:'排队',cancelled:'取消',unknown:'未知'};
+const historyCause={lookup_timeout:'查询超时',punch_timeout:'打洞超时',incoming_timeout:'接入超时',identity_failed:'身份校验失败',protocol_rejected:'协议拒绝',negotiation_timeout:'协商超时',authorization_failed:'认证失败',authorization_unconfigured:'未配置认证',connection_lost:'连接丢失',local_close:'本机关闭',peer_close:'对端关闭',transport_error:'传输错误',idle_timeout:'空闲超时',no_path:'无可用路径'};
+const historyNumericMetrics=['elapsedMs','route','count','ipv4','ipv6','rttUs','mtu','lostPackets','sentPackets','rule'];
+const historyBooleanMetrics=['inbound','outbound','tls','relayConfigured'];
+const historyAnomalyOutcomes=new Set(['failed','timeout','unavailable','rejected','packet_loss','closed','cancelled']);
+const historyRanges={ '15m':15*60*1000,'1h':60*60*1000,'24h':24*60*60*1000,'7d':7*24*60*60*1000 };
+const historyPageLimit=8;
 const logPeerNames=new Map();
-let logEntries=[],logEpoch=null,logCursor=0,logPaused=false,logTimer=null,logRequest=null,logGap=false,logError='';
+const logPeerKeys=new Map(),logPeerKeyById=new Map();
+let logPeerSignature='',logMode='live',logEntries=[],logEpoch=null,logCursor=0,logPaused=false,logTimer=null,logRequest=null,logGap=false,logError='';
+let captureState={active:false,remainingSeconds:0,dropped:0,file:null},historyHealth={failed:false,dropped:0};
+let captureBusy=false,captureSequence=0,captureError='';
+let historyEntries=[],historyMore=false,historyLoading=false,historyError='',historyRequest=null,historySequence=0;
 const logStatus=ui('live-log-status'),logOutput=ui('live-log-output'),logPeer=ui('live-log-peer');
+const captureStatus=ui('diagnostic-capture-status'),historyStatus=ui('diagnostic-history-status'),historyPeer=ui('history-peer'),historyRows=ui('history-rows');
+function integer(value){if(value===null||value===undefined||typeof value==='boolean'||value==='')return null;const number=Number(value);return Number.isSafeInteger(number)?number:null}
+function safeInt(value){const number=integer(value);return number!==null&&number>=0?number:null}
+function nodePeerKey(node){return safeInt(node?.peerKey??node?.peer_key)}
+function entryPeerKey(entry){return safeInt(entry?.peerKey??entry?.peer_key)??logPeerKeyById.get(entry?.peer)??null}
+function logPeerValue(entry){const key=entryPeerKey(entry);return key!==null?'key:'+key:entry?.peer?'id:'+entry.peer:''}
+function livePeerLabel(entry){const key=entryPeerKey(entry);return key!==null?(logPeerKeys.get(key)||'设备 '+String(key).slice(-6)):entry?.peer?'设备 '+String(entry.peer).slice(0,8):'本机'}
 function updateLogPeers(nodes){
- if(nodes.length===logPeerNames.size&&nodes.every(node=>logPeerNames.get(node.id)===node.label))return;
+ const names=new Map(),keys=new Map(),byId=new Map(),options=[];
+ for(const node of nodes){const id=String(node.id||node.peer||'');if(!id)continue;const label=String(node.label||id),key=nodePeerKey(node);names.set(id,label);if(key!==null){keys.set(key,label);byId.set(id,key)}options.push([key!==null?'key:'+key:'id:'+id,label])}
+ const signature=JSON.stringify([...names,...keys,...options]);
+ if(signature===logPeerSignature)return;
  const selected=logPeer.value;
- logPeerNames.clear();
- for(const node of nodes)logPeerNames.set(node.id,node.label);
- logPeer.replaceChildren(new Option('全部节点',''),...[...logPeerNames].map(([id,label])=>new Option(label,id)));
- logPeer.value=logPeerNames.has(selected)?selected:'';
+ logPeerSignature=signature;logPeerNames.clear();logPeerKeys.clear();logPeerKeyById.clear();
+ for(const [key,value] of names)logPeerNames.set(key,value);
+ for(const [key,value] of keys)logPeerKeys.set(key,value);
+ for(const [key,value] of byId)logPeerKeyById.set(key,value);
+ logPeer.replaceChildren(new Option('全部节点',''),...options.map(([value,label])=>new Option(label,value)));
+ logPeer.value=options.some(([value])=>value===selected)?selected:'';
+ renderHistoryPeers();
  if(!ui('activity-logs-panel').hidden)renderLogs();
 }
+function formatRtt(value){return value>=1000?(value/1000).toFixed(1)+' ms':value+' µs'}
+function historyMetricsText(metrics={}){
+ const parts=[];
+ if(metrics.elapsedMs!==undefined)parts.push('耗时 '+metrics.elapsedMs+' ms');
+ if(metrics.route!==undefined)parts.push('路径 #'+metrics.route);
+ if(metrics.count!==undefined)parts.push('数量 '+metrics.count);
+ if(metrics.osError!==undefined)parts.push('系统错误 '+metrics.osError);
+ if(metrics.ipv4!==undefined)parts.push('IPv4 '+metrics.ipv4);
+ if(metrics.ipv6!==undefined)parts.push('IPv6 '+metrics.ipv6);
+ if(metrics.rttUs!==undefined)parts.push('RTT '+formatRtt(metrics.rttUs));
+ if(metrics.mtu!==undefined)parts.push('MTU '+metrics.mtu+' 字节');
+ if(metrics.lostPackets!==undefined)parts.push('丢包 '+metrics.lostPackets);
+ if(metrics.sentPackets!==undefined)parts.push('发送 '+metrics.sentPackets);
+ if(metrics.rule!==undefined)parts.push('映射 #'+metrics.rule);
+ if(metrics.inbound!==undefined)parts.push('入站 '+(metrics.inbound?'是':'否'));
+ if(metrics.outbound!==undefined)parts.push('出站 '+(metrics.outbound?'是':'否'));
+ if(metrics.tls!==undefined)parts.push('TLS '+(metrics.tls?'是':'否'));
+ if(metrics.relayConfigured!==undefined)parts.push('中继已配置 '+(metrics.relayConfigured?'是':'否'));
+ if(metrics.cause)parts.push('原因 '+(historyCause[metrics.cause]||metrics.cause));
+ return parts.join(' · ')||'—';
+}
 function logText(entry){
- const peer=entry.peer?(logPeerNames.get(entry.peer)||entry.peer.slice(0,8)):'本机';
+ const peer=livePeerLabel(entry);
  const generation=entry.generation==null?'':' · 第 '+entry.generation+' 代';
- return '  '+(logLevel[entry.level]||entry.level)+'  '+peer+generation+'  '+entry.message;
+ const connection=entry.connectionId==null?'':' · 连接 #'+entry.connectionId;
+ return '  '+(logLevel[entry.level]||entry.level)+'  '+peer+generation+connection+'  '+entry.message;
 }
 function logTime(entry){
  return new Date(entry.timestampMs+8*60*60*1000).toISOString().slice(0,23).replace('T',' ');
 }
 function visibleLogs(){
  const query=ui('live-log-search').value.trim().toLowerCase();
- return logEntries.filter(entry=>(!logPeer.value||entry.peer===logPeer.value)&&(!query||(logTime(entry)+logText(entry)).toLowerCase().includes(query)));
+ return logEntries.filter(entry=>(!logPeer.value||logPeerValue(entry)===logPeer.value)&&(!query||(logTime(entry)+logText(entry)).toLowerCase().includes(query)));
 }
 function renderLogs(jumpToEnd=false){
  const top=logOutput.scrollTop,follow=jumpToEnd||logOutput.scrollHeight-logOutput.clientHeight-top<24;
@@ -1526,8 +1632,38 @@ function renderLogs(jumpToEnd=false){
 function showLogStatus(){
  logStatus.textContent=[logError||(logPaused?'已暂停':!logEpoch?'正在读取日志…':''),logGap?'部分早期日志已超出保留范围。':''].filter(Boolean).join(' ');
 }
-function logsVisible(){return !ui('manage-activity').hidden&&!ui('activity-logs-panel').hidden&&!document.hidden&&document.hasFocus()}
-function stopLogPolling(){clearTimeout(logTimer);logTimer=null;logRequest?.abort();logRequest=null}
+function setCapture(value={}){
+ const active=value.active===true;
+ const file=typeof value.file==='string'&&/^capture-[\w-]+\.jsonl$/.test(value.file)?value.file:null;
+ captureState={active,remainingSeconds:active?(safeInt(value.remainingSeconds)??0):0,dropped:safeInt(value.dropped)??0,file:active?file:file||captureState.file};
+}
+function renderCaptureStatus(){
+ const parts=[];
+ if(captureError)parts.push(captureError);
+ if(captureState.active)parts.push('采集中','剩余 '+captureState.remainingSeconds+' 秒');
+ else parts.push(captureState.file?'已结束':'未采集');
+ if(captureState.dropped)parts.push('采集丢弃 '+captureState.dropped+' 条');
+ if(captureState.file)parts.push('diagnostics/'+captureState.file);
+ if(historyHealth.failed)parts.push('历史写入失败');
+ if(historyHealth.dropped)parts.push('历史丢弃 '+historyHealth.dropped+' 条');
+ captureStatus.textContent=parts.join(' · ');
+ ui('diagnostic-start').disabled=captureBusy||captureState.active;
+ ui('diagnostic-stop').disabled=captureBusy||!captureState.active;
+}
+function applyDiagnosticState(value={}){
+ if(!captureBusy&&value.capture&&typeof value.capture==='object')setCapture(value.capture);
+ if(value.history&&typeof value.history==='object')historyHealth={failed:value.history.failed===true,dropped:safeInt(value.history.dropped)??0};
+ renderCaptureStatus();
+}
+function historyVisible(){return !ui('manage-activity').hidden&&!ui('activity-logs-panel').hidden&&logMode==='history'&&!document.hidden&&document.hasFocus()}
+function logsVisible(){return !ui('manage-activity').hidden&&!ui('activity-logs-panel').hidden&&logMode==='live'&&!document.hidden&&document.hasFocus()}
+function stopLogPolling(){
+ clearTimeout(logTimer);logTimer=null;logRequest?.abort();logRequest=null;
+ const abortedHistory=historyRequest!==null;
+ if(historyRequest){historyRequest.abort();historyRequest=null;historySequence++}
+ historyLoading=false;
+ if(abortedHistory&&!ui('activity-logs-panel').hidden)renderHistory();
+}
 function syncLogPolling(){
  stopLogPolling();
  if(logsVisible()&&!logPaused&&session)pollLogs();
@@ -1540,6 +1676,7 @@ async function pollLogs(){
  try{
   const page=await request('logs',logEpoch?{epoch:logEpoch,after:logCursor}:{},false,{signal:controller.signal,timeout:6000});
   if(controller.signal.aborted)return;
+  applyDiagnosticState(page);
   const reset=logEpoch!==null&&logEpoch!==page.epoch;
   if(reset)logEntries=[];
   logGap=reset||page.gap||logGap;
@@ -1566,15 +1703,16 @@ function setActivityOpen(open){
  if(!open)stopLogPolling();
 }
 function openNodeLog(peer){
- logPeer.value=peer;
+ const key=logPeerKeyById.get(peer);logPeer.value=key!==undefined?'key:'+key:logPeerNames.has(peer)?'id:'+peer:'';
  setActivityOpen(true);
+ setLogMode('live',false);
  activityTab('logs');
  ui('activity-logs-tab').focus({preventScroll:true});
 }
 ui('manage-activity-toggle').onclick=()=>{
  const open=ui('manage-activity').hidden;
  setActivityOpen(open);
- if(open)syncLogPolling();
+ if(open){syncLogPolling();if(historyVisible()&&!historyLoading)loadDiagnosticHistory()}
 };
 function activityTab(key){
  for(const name of activityTabs){
@@ -1583,8 +1721,9 @@ function activityTab(key){
   ui('activity-'+name+'-tab').tabIndex=selected?0:-1;
   ui('activity-'+name+'-panel').hidden=!selected;
  }
- if(key==='logs'){renderLogs(true);showLogStatus()}
+ if(key==='logs'){if(logMode==='history')renderHistory();else{renderLogs(true);showLogStatus()}}
  syncLogPolling();
+ if(key==='logs'&&historyVisible()&&!historyLoading)loadDiagnosticHistory();
 }
 for(const [index,key] of activityTabs.entries()){
  const tab=ui('activity-'+key+'-tab');
@@ -1615,6 +1754,123 @@ ui('live-log-copy').onclick=async()=>{
   logStatus.textContent='无法复制，请选择日志后手动复制。';
  }
 };
+function setLogMode(mode,refresh=true){
+ logMode=mode;
+ for(const [key,selected] of [['live',mode==='live'],['history',mode==='history']]){
+  const tab=ui('log-view-'+key),panel=ui('log-view-'+key+'-panel');
+  tab.setAttribute('aria-selected',String(selected));tab.tabIndex=selected?0:-1;panel.hidden=!selected;
+ }
+ if(!refresh)return;
+ syncLogPolling();
+ if(mode==='live'){renderLogs(true);showLogStatus()}
+ else{renderHistory();if(!historyLoading)loadDiagnosticHistory()}
+}
+function sanitizeHistoryEntry(value){
+ if(!value||typeof value!=='object')return null;
+ const id=safeInt(value.id),timestampMs=safeInt(value.timestampMs);
+ if(!id||timestampMs===null)return null;
+ const metrics={};
+ if(value.metrics&&typeof value.metrics==='object'){
+  for(const key of historyNumericMetrics){const number=safeInt(value.metrics[key]);if(number!==null)metrics[key]=number}
+  const osError=integer(value.metrics.osError);if(osError!==null)metrics.osError=osError;
+  for(const key of historyBooleanMetrics)if(typeof value.metrics[key]==='boolean')metrics[key]=value.metrics[key];
+  if(typeof value.metrics.cause==='string'&&Object.hasOwn(historyCause,value.metrics.cause))metrics.cause=value.metrics.cause;
+ }
+ const stage=typeof value.stage==='string'&&Object.hasOwn(historyStage,value.stage)?value.stage:'unknown';
+ const outcome=typeof value.outcome==='string'&&Object.hasOwn(historyOutcome,value.outcome)?value.outcome:'unknown';
+ return {id,timestampMs,peer:safeInt(value.peer),generation:safeInt(value.generation),connectionId:safeInt(value.connectionId),stage,outcome,metrics};
+}
+function historyPeerLabel(peer){return peer===null?'本机':logPeerKeys.get(peer)||'设备 '+String(peer).slice(-6)}
+function historyAnomaly(entry){return entry.stage==='overflow'||historyAnomalyOutcomes.has(entry.outcome)||!!entry.metrics.cause}
+function renderHistoryPeers(){
+ const selected=historyPeer.value,peers=new Map();
+ for(const [key,label] of logPeerKeys)peers.set(String(key),label);
+ if(historyEntries.some(entry=>entry.peer===null))peers.set('local','本机');
+ for(const entry of historyEntries)if(entry.peer!==null&&!peers.has(String(entry.peer)))peers.set(String(entry.peer),historyPeerLabel(entry.peer));
+ historyPeer.replaceChildren(new Option('全部设备',''),...[...peers].map(([value,label])=>new Option(label,value)));
+ historyPeer.value=peers.has(selected)?selected:'';
+}
+function visibleHistory(){
+ const peer=historyPeer.value,range=historyRanges[ui('history-range').value],connection=ui('history-connection').value.trim(),anomaly=ui('history-anomaly').checked;
+ const cutoff=range?Date.now()-range:null;
+ return historyEntries.filter(entry=>(!peer||(peer==='local'?entry.peer===null:String(entry.peer)===peer))&&(!cutoff||entry.timestampMs>=cutoff)&&(!connection||String(entry.connectionId)===connection)&&(!anomaly||historyAnomaly(entry)));
+}
+function renderHistory(){
+ renderHistoryPeers();
+ const entries=visibleHistory(),fragment=document.createDocumentFragment();
+ for(const entry of entries){
+  const row=el('tr',historyAnomaly(entry)?'history-anomaly':''),time=el('td'),stamp=el('time','',logTime(entry));
+  stamp.dateTime=new Date(entry.timestampMs).toISOString();time.append(stamp);
+  row.append(time,el('td','',historyPeerLabel(entry.peer)),el('td','',historyStage[entry.stage]||entry.stage),el('td','',historyOutcome[entry.outcome]||entry.outcome),el('td','history-connection',entry.connectionId===null?'—':'#'+entry.connectionId),el('td','',historyMetricsText(entry.metrics)));
+  fragment.append(row);
+ }
+ if(!entries.length){const row=el('tr','history-empty'),cell=el('td','',historyLoading?'正在读取诊断历史…':historyEntries.length?'没有匹配的诊断历史。':'暂无诊断历史。');cell.colSpan=6;row.append(cell);fragment.append(row)}
+ historyRows.replaceChildren(fragment);
+ ui('history-refresh').disabled=historyLoading;
+ ui('history-export').disabled=historyLoading||!entries.length;
+ historyStatus.textContent=[historyError,historyLoading?'正在读取诊断历史…':'','已加载 '+historyEntries.length+' 条'+(historyMore?' · 仅显示最近 2048 条':'')].filter(Boolean).join(' · ');
+}
+async function loadDiagnosticHistory(){
+ if(!historyVisible()||session===null||historyLoading)return;
+ const controller=new AbortController(),sequence=++historySequence,captureAtRequest=captureSequence;
+ historyLoading=true;historyError='';historyRequest=controller;renderHistory();
+ try{
+  let before=null,more=false;
+  const loaded=[],seen=new Set();
+  for(let pageIndex=0;pageIndex<historyPageLimit;pageIndex++){
+   const page=await request('diagnostic_history',before===null?{}:{before},false,{signal:controller.signal,timeout:15000});
+   if(controller.signal.aborted||sequence!==historySequence)return;
+   if(pageIndex===0&&captureAtRequest===captureSequence)applyDiagnosticState(page);
+   const incoming=Array.isArray(page.entries)?page.entries.map(sanitizeHistoryEntry).filter(Boolean):[];
+   for(const entry of incoming)if(!seen.has(entry.id)){seen.add(entry.id);loaded.push(entry)}
+   more=page.more===true;
+   if(!more||!incoming.length)break;
+   const oldest=incoming.reduce((minimum,entry)=>Math.min(minimum,entry.id),Number.MAX_SAFE_INTEGER);
+   if(before!==null&&oldest>=before)break;
+   before=oldest;
+  }
+  historyEntries=loaded.sort((left,right)=>right.id-left.id);
+  historyMore=more;
+ }catch(error){
+  if(!controller.signal.aborted&&sequence===historySequence)historyError='历史读取失败：'+error.message;
+ }finally{
+  if(historyRequest===controller){historyRequest=null;historyLoading=false;renderHistory()}
+ }
+}
+function exportHistoryEntry(entry){
+ const metrics={};
+ for(const key of historyNumericMetrics)if(entry.metrics[key]!==undefined)metrics[key]=entry.metrics[key];
+ if(entry.metrics.osError!==undefined)metrics.osError=entry.metrics.osError;
+ for(const key of historyBooleanMetrics)if(entry.metrics[key]!==undefined)metrics[key]=entry.metrics[key];
+ if(entry.metrics.cause!==undefined)metrics.cause=entry.metrics.cause;
+ return {id:entry.id,timestampMs:entry.timestampMs,peer:entry.peer,generation:entry.generation,connectionId:entry.connectionId,stage:entry.stage,outcome:entry.outcome,metrics};
+}
+ui('log-view-live').onclick=()=>setLogMode('live');
+ui('log-view-history').onclick=()=>setLogMode('history');
+ui('log-view-live').onkeydown=event=>{if(event.key==='ArrowRight'||event.key==='End'){event.preventDefault();setLogMode('history');ui('log-view-history').focus()}};
+ui('log-view-history').onkeydown=event=>{if(event.key==='ArrowLeft'||event.key==='Home'){event.preventDefault();setLogMode('live');ui('log-view-live').focus()}};
+historyPeer.onchange=()=>renderHistory();
+ui('history-range').onchange=()=>renderHistory();
+ui('history-connection').oninput=()=>renderHistory();
+ui('history-anomaly').onchange=()=>renderHistory();
+ui('history-refresh').onclick=()=>loadDiagnosticHistory();
+ui('history-export').onclick=()=>{
+ const entries=visibleHistory().map(exportHistoryEntry),blob=new Blob([JSON.stringify(entries,null,2)],{type:'application/json'}),url=URL.createObjectURL(blob),link=document.createElement('a');
+ link.href=url;link.download='veytrane-diagnostic-history.json';link.click();URL.revokeObjectURL(url);
+ historyStatus.textContent='已导出 '+entries.length+' 条。';
+};
+async function changeCapture(start){
+ if(captureBusy)return;
+ const seconds=Number(ui('diagnostic-seconds').value);
+ if(start&&(!Number.isInteger(seconds)||seconds<1||seconds>3600))return;
+ captureSequence++;captureBusy=true;captureError='';clearTimeout(logTimer);logTimer=null;logRequest?.abort();logRequest=null;renderCaptureStatus();
+ try{setCapture(await request(start?'start_diagnostics':'stop_diagnostics',start?{seconds}:{},true))}
+ catch(error){captureError=(start?'采集启动失败：':'采集停止失败：')+error.message+(error.uncertain?' 请刷新状态确认。':'')}
+ finally{captureSequence++;captureBusy=false;renderCaptureStatus();if(logsVisible()&&!logPaused&&session)syncLogPolling()}
+}
+ui('diagnostic-start').onclick=()=>changeCapture(true);
+ui('diagnostic-stop').onclick=()=>changeCapture(false);
+renderCaptureStatus();
 document.addEventListener('visibilitychange',syncLogPolling);
 window.addEventListener('blur',stopLogPolling);
 window.addEventListener('focus',syncLogPolling);

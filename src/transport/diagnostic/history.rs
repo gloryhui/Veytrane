@@ -12,6 +12,7 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant},
 };
+use veytrane_transport::identity::diagnostic_key;
 
 const SLOTS: usize = 8;
 const ROWS: usize = 256;
@@ -181,23 +182,18 @@ pub(crate) fn transport_generation(peer: NodeId, id: usize) -> Option<u64> {
 }
 
 pub(crate) fn peer_key(peer: NodeId) -> u64 {
-    fingerprint(peer.as_bytes())
+    diagnostic_key(peer.as_bytes())
 }
 
 pub(crate) fn rule_key(rule: &str) -> u64 {
-    fingerprint(rule.as_bytes())
-}
-
-fn fingerprint(bytes: &[u8]) -> u64 {
-    let digest = blake3::hash(bytes);
-    u64::from_le_bytes(digest.as_bytes()[..8].try_into().unwrap()) & MAX_ID
+    diagnostic_key(rule.as_bytes())
 }
 
 pub(crate) fn connection_id(peer: NodeId, generation: u64) -> u64 {
     let mut input = Vec::from(peer.as_bytes().as_slice());
     input.extend_from_slice(&SESSION.load(Ordering::Relaxed).to_le_bytes());
     input.extend_from_slice(&generation.to_le_bytes());
-    fingerprint(&input)
+    diagnostic_key(&input)
 }
 
 impl Entry {

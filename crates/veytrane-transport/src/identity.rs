@@ -27,6 +27,11 @@ pub const SECRET_KEY_LEN: usize = 32;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct NodeId([u8; NODE_ID_LEN]);
 
+pub fn diagnostic_key(bytes: &[u8]) -> u64 {
+    let digest = blake3::hash(bytes);
+    u64::from_le_bytes(digest.as_bytes()[..8].try_into().unwrap()) & ((1 << 53) - 1)
+}
+
 impl NodeId {
     /// 由公钥推导节点 ID。
     pub fn from_public_key(public_key: &VerifyingKey) -> Self {

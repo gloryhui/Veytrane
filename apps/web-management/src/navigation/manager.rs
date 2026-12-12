@@ -16,6 +16,7 @@ use std::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_rustls::rustls;
+use veytrane_transport::identity::{NodeId, diagnostic_key};
 
 const DATA_OPEN: &str = r#"<script id="navigation-data" type="application/json">"#;
 const DATA_CLOSE: &str = "</script>";
@@ -172,6 +173,7 @@ impl Manager {
             });
             nodes.push(json!({
                 "id": peer,
+                "peerKey": NodeId::from_hex(&peer).ok().map(|node| diagnostic_key(node.as_bytes())),
                 "label": self.peer_label(&peer, &Value::Object(settings.clone()), &baseline),
                 "phase": peer_state.get("phase").and_then(Value::as_str).unwrap_or("unknown"),
                 "rttMs": rtt_ms,

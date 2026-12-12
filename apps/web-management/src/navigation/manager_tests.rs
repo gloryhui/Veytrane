@@ -324,6 +324,11 @@ async fn state_and_navigation_keep_agent_forwarding_in_place() {
     assert_eq!(state["host"]["name"], "Primary");
     assert_eq!(state["navigation"]["services"][0]["id"], "admin");
     assert_eq!(state["nodes"][0]["rttMs"], 1.2);
+    let peer = veytrane_transport::identity::NodeId::from_hex(REMOTE).unwrap();
+    assert_eq!(
+        state["nodes"][0]["peerKey"],
+        veytrane_transport::identity::diagnostic_key(peer.as_bytes())
+    );
     assert_eq!(state["rules"][0]["listening"], true);
     assert!(
         fixture

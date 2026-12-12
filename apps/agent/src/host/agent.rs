@@ -227,10 +227,16 @@ impl Agent {
             }
             Command::DiagnosticHistory { before } => {
                 let root = self.paths.root.clone();
-                tokio::task::spawn_blocking(move || diagnostic::history::page(&root, before))
-                    .await
-                    .map_err(|_| "诊断历史查询中断")?
-                    .map_err(|_| "无法读取诊断历史".to_owned())
+                let mut page =
+                    tokio::task::spawn_blocking(move || diagnostic::history::page(&root, before))
+                        .await
+                        .map_err(|_| "诊断历史查询中断")?
+                        .map_err(|_| "无法读取诊断历史")?;
+                if before.is_none() {
+                    page["capture"] = diagnostic::capture_status();
+                    page["history"] = diagnostic::history::status();
+                }
+                Ok(page)
             }
             Command::StartDiagnostics { seconds } => {
                 let root = self.paths.root.clone();
