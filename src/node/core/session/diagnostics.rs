@@ -297,6 +297,7 @@ pub(super) fn quality(
     route: u64,
     connection: &quinn::Connection,
     outcome: Outcome,
+    elapsed: Option<std::time::Duration>,
 ) {
     let stats = connection.stats().path;
     let cause = connection.close_reason().map(|reason| match reason {
@@ -314,6 +315,8 @@ pub(super) fn quality(
         outcome,
         Metrics {
             route: Some(route),
+            family: Some(crate::net::AddressFamily::of(connection.remote_address())),
+            elapsed_ms: elapsed.map(|value| value.as_millis() as u64),
             cause,
             rtt_us: Some(stats.rtt.as_micros() as u64),
             mtu: Some(stats.current_mtu),

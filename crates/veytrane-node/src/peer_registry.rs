@@ -171,6 +171,13 @@ impl PeerRegistry {
         self.peers.get(&peer).map(|record| record.generation)
     }
 
+    pub fn attempt_elapsed(&self, peer: NodeId, generation: u64) -> Option<Duration> {
+        self.peers
+            .get(&peer)
+            .filter(|record| record.generation == generation)
+            .map(|record| record.started.elapsed())
+    }
+
     pub fn state(&self, peer: NodeId) -> Option<&PeerLifecycle> {
         self.peers.get(&peer).map(|record| &record.state)
     }

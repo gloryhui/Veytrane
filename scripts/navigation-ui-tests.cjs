@@ -28,7 +28,7 @@ const historyPageOne=[
 ];
 const historyPageTwo=[
  {id:4,timestampMs:diagnosticNow-1200000,peer:peerKeys.get(peers[1]),generation:1,connectionId:704,stage:'authorization',outcome:'rejected',metrics:{cause:'authorization_failed',token:fixturePrivateMarker}},
- {id:3,timestampMs:diagnosticNow-1300000,peer:peerKeys.get(peers[0]),generation:1,connectionId:703,stage:'forward_open',outcome:'start',metrics:{route:2,rule:9,relayConfigured:true}},
+ {id:3,timestampMs:diagnosticNow-1300000,peer:peerKeys.get(peers[0]),generation:1,connectionId:703,stage:'transport',outcome:'direct',metrics:{family:'ipv6',route:2,elapsedMs:37,relayConfigured:true}},
  {id:2,timestampMs:diagnosticNow-1400000,peer:peerKeys.get(peers[1]),generation:1,connectionId:702,stage:'heartbeat',outcome:'ready',metrics:{rttUs:850}},
  {id:1,timestampMs:diagnosticNow-1500000,peer:peerKeys.get(peers[0]),generation:1,connectionId:null,stage:'forward_bridge',outcome:'closed',metrics:{cause:'peer_close'}}
 ];
@@ -545,6 +545,7 @@ async function hostScenario({name,host,hostSource,bootstrapHost=null,assertEdita
    assert.match(ui('diagnostic-history-status').textContent,/已加载 9 条/);
    assert.match(ui('history-rows').textContent,/Ubuntu/);
    assert.match(ui('history-rows').textContent,/远端目标不可达/);
+   assert.match(ui('history-rows').textContent,/IPv6 · 耗时 37 ms/);
    assert.doesNotMatch(ui('history-rows').textContent,new RegExp(String(peerKeys.get(peers[0]))));
    for(const text of ['转发桥接','就绪','耗时 42 ms','RTT 1.3 ms','映射 #12','入站 是','系统错误 -1','原因 接入超时'])assert.match(ui('history-rows').textContent,new RegExp(text));
   });
@@ -568,7 +569,8 @@ async function hostScenario({name,host,hostSource,bootstrapHost=null,assertEdita
    window.HTMLAnchorElement.prototype.click=function(){download=this.download};
    try{ui('history-export').click();await flush()}finally{window.URL.createObjectURL=create;window.URL.revokeObjectURL=revoke;window.HTMLAnchorElement.prototype.click=anchorClick;window.Blob=BlobClass}
    assert.equal(download,'veytrane-diagnostic-history.json');
-   const data=JSON.parse(exportedText),keys=['connectionId','generation','id','metrics','outcome','peer','stage','timestampMs'],metrics=new Set(['elapsedMs','route','count','osError','ipv4','ipv6','rttUs','mtu','lostPackets','sentPackets','rule','inbound','outbound','tls','relayConfigured','cause']);
+   const data=JSON.parse(exportedText),keys=['connectionId','generation','id','metrics','outcome','peer','stage','timestampMs'],metrics=new Set(['elapsedMs','route','count','osError','ipv4','ipv6','rttUs','mtu','lostPackets','sentPackets','rule','inbound','outbound','tls','relayConfigured','cause','family']);
+   assert.equal(data.find(entry=>entry.id===3).metrics.family,'ipv6');
    assert.equal(data.length,5);
    for(const entry of data){assert.deepEqual(Object.keys(entry).sort(),keys);for(const key of Object.keys(entry.metrics))assert.ok(metrics.has(key),key);assert.ok(entry.peer===null||Number.isSafeInteger(entry.peer))}
    assert.equal(data.find(entry=>entry.id===7).metrics.osError,-1);

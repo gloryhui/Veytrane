@@ -163,6 +163,16 @@ async fn direct_diagnostics_link_authorized_quic_to_a_failed_tcp_open() {
             .iter()
             .find(|entry| entry["stage"] == "forward_open" && entry["outcome"] == "failed")
         {
+            let entries = page["entries"].as_array().unwrap();
+            for (stage, outcome) in [("dial", "ready"), ("transport", "direct")] {
+                assert!(entries.iter().any(|row| {
+                    row["connectionId"] == entry["connectionId"]
+                        && row["stage"] == stage
+                        && row["outcome"] == outcome
+                        && row["metrics"]["family"] == "ipv4"
+                        && row["metrics"]["elapsedMs"].is_number()
+                }), "missing {stage} timing: {page}");
+            }
             break entry.clone();
         }
         assert!(Instant::now() < deadline, "missing TCP failure in {page}");

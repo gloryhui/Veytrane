@@ -1585,6 +1585,7 @@ function updateLogPeers(nodes){
 function formatRtt(value){return value>=1000?(value/1000).toFixed(1)+' ms':value+' µs'}
 function historyMetricsText(metrics={}){
  const parts=[];
+ if(metrics.family)parts.push(metrics.family==='ipv6'?'IPv6':'IPv4');
  if(metrics.elapsedMs!==undefined)parts.push('耗时 '+metrics.elapsedMs+' ms');
  if(metrics.route!==undefined)parts.push('路径 #'+metrics.route);
  if(metrics.count!==undefined)parts.push('数量 '+metrics.count);
@@ -1776,6 +1777,7 @@ function sanitizeHistoryEntry(value){
   const osError=integer(value.metrics.osError);if(osError!==null)metrics.osError=osError;
   for(const key of historyBooleanMetrics)if(typeof value.metrics[key]==='boolean')metrics[key]=value.metrics[key];
   if(typeof value.metrics.cause==='string'&&Object.hasOwn(historyCause,value.metrics.cause))metrics.cause=value.metrics.cause;
+  if(['ipv4','ipv6'].includes(value.metrics.family))metrics.family=value.metrics.family;
  }
  const stage=typeof value.stage==='string'&&Object.hasOwn(historyStage,value.stage)?value.stage:'unknown';
  const outcome=typeof value.outcome==='string'&&Object.hasOwn(historyOutcome,value.outcome)?value.outcome:'unknown';
@@ -1844,6 +1846,7 @@ function exportHistoryEntry(entry){
  if(entry.metrics.osError!==undefined)metrics.osError=entry.metrics.osError;
  for(const key of historyBooleanMetrics)if(entry.metrics[key]!==undefined)metrics[key]=entry.metrics[key];
  if(entry.metrics.cause!==undefined)metrics.cause=entry.metrics.cause;
+ if(entry.metrics.family!==undefined)metrics.family=entry.metrics.family;
  return {id:entry.id,timestampMs:entry.timestampMs,peer:entry.peer,generation:entry.generation,connectionId:entry.connectionId,stage:entry.stage,outcome:entry.outcome,metrics};
 }
 ui('log-view-live').onclick=()=>setLogMode('live');

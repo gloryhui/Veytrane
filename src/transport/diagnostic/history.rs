@@ -118,6 +118,8 @@ pub(crate) enum Outcome {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Metrics {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub family: Option<veytrane_transport::udp::AddressFamily>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cause: Option<Cause>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rule: Option<u64>,

@@ -4738,6 +4738,7 @@ async fn run_session<B>(
                     } else {
                         Outcome::Direct
                     },
+                    peers.attempt_elapsed(peer, generation),
                 );
                 udp_diag::session_winner(
                     peer,
@@ -5248,6 +5249,7 @@ async fn run_session<B>(
                             closed_network,
                             connection,
                             Outcome::Closed,
+                            None,
                         );
                     }
                     if network_interruption {
@@ -6905,12 +6907,11 @@ async fn race_peer_paths_observed(
                     let dial_progress = path_progress.clone();
                     dials.spawn(async move {
                         time::sleep(crate::net::race::CANDIDATE_STAGGER * index as u32).await;
-                        udp_diag::session_quic(
+                        let attempt = udp_diag::QuicAttempt::start(
                             peer,
                             generation,
                             path_route,
                             "dial",
-                            "start",
                             Some(path_local),
                             Some(remote),
                         );
@@ -6918,12 +6919,8 @@ async fn race_peer_paths_observed(
                             crate::net::race::PATH_TIMEOUT,
                             PreparedTransport::dial(&endpoint, remote, &identity, peer),
                         )
-                        .await
-                        .map_err(|_| {
-                            Error::Transport(format!("{remote} authenticated path timeout"))
-                        })
-                        .and_then(|result| result);
-                        if result.is_ok()
+                        .await;
+                        if matches!(result, Ok(Ok(_)))
                             && dial_progress
                                 .as_ref()
                                 .is_some_and(|progress| !progress.begin_transport())
@@ -6932,16 +6929,10 @@ async fn race_peer_paths_observed(
                                 "peer attempt superseded after authenticated QUIC".into(),
                             ));
                         }
-                        udp_diag::session_quic(
-                            peer,
-                            generation,
-                            path_route,
-                            "dial",
-                            if result.is_ok() { "ready" } else { "failed" },
-                            Some(path_local),
-                            Some(remote),
-                        );
-                        result
+                        attempt.finish_dial(&result);
+                        result.map_err(|_| {
+                            Error::Transport(format!("{remote} authenticated path timeout"))
+                        })?
                     });
                 }
                 crate::net::race::select_prepared(dials)
@@ -6951,12 +6942,11 @@ async fn race_peer_paths_observed(
         }
         if let Some(relay) = relay {
             tasks.spawn(async move {
-                udp_diag::session_quic(
+                let attempt = udp_diag::QuicAttempt::start(
                     peer,
                     generation,
                     route,
                     "relay_prepare",
-                    "start",
                     None,
                     None,
                 );
@@ -6964,15 +6954,7 @@ async fn race_peer_paths_observed(
                     .prepare(identity, peer, token)
                     .await
                     .map(|prepared| (route, prepared));
-                udp_diag::session_quic(
-                    peer,
-                    generation,
-                    route,
-                    "relay_prepare",
-                    if result.is_ok() { "ready" } else { "failed" },
-                    None,
-                    None,
-                );
+                attempt.finish(result.is_ok());
                 result
             });
         }
@@ -7008,20 +6990,13 @@ async fn race_peer_paths_observed(
     if let Some(relay) = relay {
         let relay_identity = identity.clone();
         authentication.spawn(async move {
-            udp_diag::session_quic(peer, generation, route, "relay_wait", "start", None, None);
+            let attempt =
+                udp_diag::QuicAttempt::start(peer, generation, route, "relay_wait", None, None);
             let result = relay
                 .wait(relay_identity, peer, token)
                 .await
                 .map(|winner| (route, winner));
-            udp_diag::session_quic(
-                peer,
-                generation,
-                route,
-                "relay_wait",
-                if result.is_ok() { "ready" } else { "failed" },
-                None,
-                None,
-            );
+            attempt.finish(result.is_ok());
             result
         });
     }
@@ -7040,12 +7015,11 @@ async fn race_peer_paths_observed(
                 let Some((incoming_route, incoming)) = incoming else { break Err(Error::Transport("incoming generation retired".into())); };
                 if authentication.len() >= MAX_CANDIDATES { incoming.refuse(); continue; }
                 let remote = incoming.remote_address();
-                udp_diag::session_quic(
+                let attempt = udp_diag::QuicAttempt::start(
                     peer,
                     generation,
                     incoming_route,
                     "accept",
-                    "start",
                     None,
                     Some(remote),
                 );
@@ -7063,15 +7037,7 @@ async fn race_peer_paths_observed(
                             "peer attempt superseded after authenticated incoming QUIC".into(),
                         ));
                     }
-                    udp_diag::session_quic(
-                        peer,
-                        generation,
-                        incoming_route,
-                        "accept",
-                        if result.is_ok() { "ready" } else { "failed" },
-                        None,
-                        Some(remote),
-                    );
+                    attempt.finish(result.is_ok());
                     result
                 });
             }

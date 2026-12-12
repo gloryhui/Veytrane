@@ -40,12 +40,11 @@ pub(super) fn dial(
                 candidates.spawn(async move {
                     time::sleep(crate::net::race::CANDIDATE_STAGGER * index as u32).await;
                     let local = endpoint.local_addr().ok();
-                    udp_diag::session_quic(
+                    let attempt = udp_diag::QuicAttempt::start(
                         peer,
                         generation,
                         None,
                         "dial",
-                        "start",
                         local,
                         Some(address),
                     );
@@ -54,20 +53,7 @@ pub(super) fn dial(
                         PreparedTransport::dial(&endpoint, address, &identity, peer),
                     )
                     .await;
-                    let outcome = match &result {
-                        Ok(Ok(_)) => "ready",
-                        Ok(Err(_)) => "failed",
-                        Err(_) => "timeout",
-                    };
-                    udp_diag::session_quic(
-                        peer,
-                        generation,
-                        None,
-                        "dial",
-                        outcome,
-                        local,
-                        Some(address),
-                    );
+                    attempt.finish_dial(&result);
                     result.map_err(|_| Error::Transport("IP直连身份握手超时".into()))?
                 });
             }
@@ -106,6 +92,7 @@ pub(super) async fn identify(
     // Remote address / discovery TXT records do not establish an identity. Only the
     // existing signed TLS-exporter handshake is allowed to produce a peer ID.
     let started = time::Instant::now();
+    let family = AddressFamily::of(incoming.remote_address());
     let result = time::timeout(
         crate::net::race::PATH_TIMEOUT,
         PreparedTransport::accept_identified(incoming, &identity),
@@ -132,6 +119,7 @@ pub(super) async fn identify(
             },
             Metrics {
                 route: Some(route),
+                family: Some(family),
                 elapsed_ms: Some(started.elapsed().as_millis() as u64),
                 cause: Some(Cause::IdentityFailed),
                 ..Default::default()

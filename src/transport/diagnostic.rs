@@ -545,17 +545,87 @@ pub fn session_attempt_path(
     ));
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn session_quic(
+pub(crate) struct QuicAttempt {
     peer: NodeId,
     generation: u64,
-    route: impl Into<Option<u64>>,
+    route: Option<u64>,
     operation: &'static str,
-    outcome: &'static str,
     local: Option<SocketAddr>,
     remote: Option<SocketAddr>,
-) {
-    let route = route.into();
+    started: Instant,
+    finished: bool,
+}
+
+impl QuicAttempt {
+    pub(crate) fn start(
+        peer: NodeId,
+        generation: u64,
+        route: impl Into<Option<u64>>,
+        operation: &'static str,
+        local: Option<SocketAddr>,
+        remote: Option<SocketAddr>,
+    ) -> Self {
+        let attempt = Self {
+            peer,
+            generation,
+            route: route.into(),
+            operation,
+            local,
+            remote,
+            started: Instant::now(),
+            finished: false,
+        };
+        session_quic(&attempt, Outcome::Start, None);
+        attempt
+    }
+
+    pub(crate) fn finish(mut self, success: bool) {
+        self.finished = true;
+        if success {
+            session_quic(&self, Outcome::Ready, None);
+        } else {
+            session_quic(&self, Outcome::Failed, Some(history::Cause::TransportError));
+        }
+    }
+
+    pub(crate) fn finish_dial<Transport>(
+        mut self,
+        result: &Result<crate::error::Result<Transport>, tokio::time::error::Elapsed>,
+    ) {
+        self.finished = true;
+        let (outcome, cause) = match result {
+            Ok(Ok(_)) => (Outcome::Ready, None),
+            Ok(Err(crate::error::Error::Identity(_))) => {
+                (Outcome::Failed, Some(history::Cause::IdentityFailed))
+            }
+            Ok(Err(crate::error::Error::Protocol(_))) => {
+                (Outcome::Failed, Some(history::Cause::ProtocolRejected))
+            }
+            Ok(Err(_)) => (Outcome::Failed, Some(history::Cause::TransportError)),
+            Err(_) => (Outcome::Timeout, None),
+        };
+        session_quic(&self, outcome, cause);
+    }
+}
+
+impl Drop for QuicAttempt {
+    fn drop(&mut self) {
+        if !self.finished {
+            session_quic(self, Outcome::Cancelled, None);
+        }
+    }
+}
+
+fn session_quic(attempt: &QuicAttempt, result: Outcome, cause: Option<history::Cause>) {
+    let QuicAttempt {
+        peer,
+        generation,
+        route,
+        operation,
+        local,
+        remote,
+        ..
+    } = *attempt;
     let (stage, operation_label) = match operation {
         "dial" => (Stage::Dial, "出站"),
         "accept" => (Stage::Accept, "入站"),
@@ -563,11 +633,12 @@ pub fn session_quic(
         "relay_prepare" => (Stage::Relay, "准备中继"),
         _ => (Stage::Transport, operation),
     };
-    let (level, phase, result) = match outcome {
-        "start" => (Level::Info, "开始", Outcome::Start),
-        "ready" => (Level::Info, "已就绪", Outcome::Ready),
-        "timeout" => (Level::Warn, "超时", Outcome::Timeout),
-        _ => (Level::Warn, "失败", Outcome::Failed),
+    let (level, phase, outcome) = match result {
+        Outcome::Start => (Level::Info, "开始", "start"),
+        Outcome::Ready => (Level::Info, "已就绪", "ready"),
+        Outcome::Timeout => (Level::Warn, "超时", "timeout"),
+        Outcome::Cancelled => (Level::Info, "已取消", "cancelled"),
+        _ => (Level::Warn, "失败", "failed"),
     };
     note(
         Some(peer),
@@ -576,8 +647,10 @@ pub fn session_quic(
         result,
         Metrics {
             route,
-            ipv4: remote.map(|address| u64::from(address.is_ipv4())),
-            ipv6: remote.map(|address| u64::from(address.is_ipv6())),
+            cause,
+            elapsed_ms: (result != Outcome::Start)
+                .then(|| attempt.started.elapsed().as_millis() as u64),
+            family: remote.map(crate::net::AddressFamily::of),
             ..Default::default()
         },
     );
