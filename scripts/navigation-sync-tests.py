@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import re
 import shlex
 import stat
 import tempfile
@@ -35,6 +36,11 @@ class NavigationSyncTests(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.template = self.root / "template.html"
         self.template.write_text(TEMPLATE, encoding="utf-8")
+        self.repository = self.root / "repository"
+        self.repository.mkdir()
+        repository_root = mock.patch.object(NAVIGATION, "REPOSITORY_ROOT", self.repository)
+        repository_root.start()
+        self.addCleanup(repository_root.stop)
 
     def tearDown(self):
         self.temporary.cleanup()
@@ -200,6 +206,121 @@ class NavigationSyncTests(unittest.TestCase):
         self.assertNotIn("private-password", public_text)
         self.assertIn("private-user", private_text)
         self.assertEqual(stat.S_IMODE(Path(config["page"]).stat().st_mode), 0o600)
+
+    def test_wechat_private_login_is_enabled_for_all_supported_platforms(self):
+        secret = {"username": "fixture-wechat-account", "password": "fixture-value"}
+        for index, platform in enumerate(("macos", "windows", "linux")):
+            with self.subTest(platform=platform):
+                target = f"127.0.0.1:{43001 + index}"
+                config = self.fixture(platform, [self.forward("rule-wechat", "wechat-selkies", UBUNTU, target)])
+                page = Path(config["page"])
+                page.parent.mkdir(parents=True, exist_ok=True)
+                config["remote"] = {"name": "Ubuntu", "node_id": UBUNTU}
+                (page.parent / "show-wechat-selkies-login").touch()
+                public = self.root / f"public-{platform}.html"
+                remote_services = {"wechat-selkies": {"id": "wechat-selkies", "target": target, "enabled": True}}
+                with mock.patch.object(NAVIGATION, "remote_status_and_services", return_value=(UBUNTU, remote_services)), \
+                        mock.patch.object(NAVIGATION, "read_authorized_catalog",
+                                          return_value={"wechat-selkies": "WeChat desktop"}) as catalog, \
+                        mock.patch.object(NAVIGATION, "read_wechat_selkies_login", return_value=secret) as login:
+                    NAVIGATION.generate(config, output=public, template=self.template)
+                private_text = page.read_text(encoding="utf-8")
+                public_text = public.read_text(encoding="utf-8")
+                self.assertIn(secret["password"], private_text)
+                self.assertNotIn(secret["username"], public_text)
+                self.assertNotIn(secret["password"], public_text)
+                catalog.assert_called_once()
+                login.assert_called_once_with(config, target)
+
+    def test_wechat_private_login_rejects_unverified_paths(self):
+        service = {"serviceId": "wechat-selkies", "remote": True, "protocol": "https",
+                   "enabled": True, "remoteConfigVerified": True, "targetVerified": True,
+                   "peerNodeId": UBUNTU, "target": "127.0.0.1:44001"}
+        for name, update in {
+            "disabled": {"enabled": False}, "http": {"protocol": "http"},
+            "unverified remote": {"remoteConfigVerified": False},
+            "unverified target": {"targetVerified": False},
+            "catalog peer": {"remote": False}, "missing peer": {"peerNodeId": None},
+            "invalid target": {"target": "fixture-target"}, "other service": {"serviceId": "chromium-web"},
+        }.items():
+            self.assertIsNone(NAVIGATION._wechat_login_service([{**service, **update}]), name)
+
+        config = self.fixture("windows", [])
+        config["remote"] = {"name": "Ubuntu", "node_id": UBUNTU}
+        marker = Path(config["page"]).parent / "show-wechat-selkies-login"
+        marker.parent.mkdir(parents=True)
+        marker.touch()
+        with mock.patch.object(NAVIGATION, "read_authorized_catalog", return_value={}) as catalog, \
+                mock.patch.object(NAVIGATION, "read_wechat_selkies_login") as login, \
+                mock.patch.object(NAVIGATION, "atomic_write") as write:
+            self.assertTrue(NAVIGATION.write_private_navigation(
+                config, TEMPLATE, {"services": [service]}, local={}))
+        catalog.assert_called_once_with({}, UBUNTU)
+        login.assert_not_called()
+        write.assert_called_once()
+
+        for candidate, remote in (
+                (marker.name, None),
+                ("show-wechat-login", {"name": "Ubuntu", "node_id": UBUNTU})):
+            marker.unlink()
+            (marker.parent / candidate).touch()
+            config["remote"] = remote
+            with mock.patch.object(NAVIGATION, "read_authorized_catalog") as catalog, \
+                    mock.patch.object(NAVIGATION, "read_wechat_selkies_login") as login, \
+                    mock.patch.object(NAVIGATION, "atomic_write") as write:
+                self.assertFalse(NAVIGATION.write_private_navigation(
+                    config, TEMPLATE, {"services": [service]}, local={}))
+            write.assert_not_called()
+            catalog.assert_not_called()
+            login.assert_not_called()
+
+    def test_wechat_credential_failure_preserves_page_and_uses_dynamic_target(self):
+        target = "127.0.0.1:47001"
+        config = self.fixture("windows", [self.forward("rule-wechat", "wechat-selkies", UBUNTU, target)])
+        page = Path(config["page"])
+        page.parent.mkdir(parents=True)
+        page.write_text("existing-private-page", encoding="utf-8")
+        page.chmod(0o600)
+        config["remote"] = {"name": "Ubuntu", "node_id": UBUNTU}
+        (page.parent / "show-wechat-selkies-login").touch()
+        remote_services = {"wechat-selkies": {"id": "wechat-selkies", "target": target, "enabled": True}}
+        with mock.patch.object(NAVIGATION, "remote_status_and_services", return_value=(UBUNTU, remote_services)), \
+                mock.patch.object(NAVIGATION, "read_authorized_catalog",
+                                  return_value={"wechat-selkies": "WeChat desktop"}), \
+                mock.patch.object(NAVIGATION, "read_wechat_selkies_login",
+                                  side_effect=NAVIGATION.NavigationError("credential lookup failed")), \
+                mock.patch.object(NAVIGATION, "atomic_write", wraps=NAVIGATION.atomic_write) as write:
+            with self.assertRaises(NAVIGATION.NavigationError):
+                NAVIGATION.generate(config, output=page, template=self.template)
+        write.assert_not_called()
+        self.assertEqual(page.read_text(encoding="utf-8"), "existing-private-page")
+
+        with mock.patch.object(NAVIGATION, "_read_remote_secret",
+                               return_value={"username": "fixture-wechat-account",
+                                             "password": "fixture-wechat-password"}) as read:
+            NAVIGATION.read_wechat_selkies_login({}, target)
+        script = read.call_args.args[1]
+        self.assertIn("app/docker-deployments/wechat-selkies/compose.yaml", script)
+        self.assertIn('"3001/tcp"', script)
+        self.assertIn('"127.0.0.1"', script)
+        self.assertIn('"47001"', script)
+
+    def test_public_template_contains_no_private_login_data(self):
+        text = (REPOSITORY_ROOT / "service-navigation.html").read_text(encoding="utf-8")
+        data = json.loads(re.search(
+            r'<script id="navigation-data" type="application/json">([\s\S]*?)</script>', text).group(1))
+        for service in data["services"]:
+            self.assertFalse({"login", "loginUrl", "username", "password"} & set(service), service.get("id"))
+
+    def test_private_navigation_inside_repository_is_rejected(self):
+        config = self.fixture("windows", [])
+        config["remote"] = {"name": "Ubuntu", "node_id": UBUNTU}
+        page = self.repository / "navigation/service-navigation.html"
+        page.parent.mkdir(parents=True)
+        (page.parent / "show-wechat-selkies-login").touch()
+        config["page"] = str(page)
+        with self.assertRaisesRegex(NAVIGATION.NavigationError, "outside the repository"):
+            NAVIGATION.write_private_navigation(config, "<html></html>", {"services": []}, local={})
 
     def test_private_acl_is_applied_to_empty_temporary_file_before_content(self):
         observed = []

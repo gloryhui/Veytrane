@@ -1000,12 +1000,13 @@ function mappingRoute(s){
  box.setAttribute('aria-label',s.remote?remoteLabel+' '+s.target+' 经 P2P 转发到 '+localName()+' '+s.listen:'本机直接访问 '+s.listen);box.append(line);return box;
 }
 function loginHelp(card,s){
+ const wechat=s.serviceId==='wechat-selkies';
  const name={'chromium-web':'Chromium','rustfs-console':'RustFS','wechat-selkies':'微信远程桌面'}[s.serviceId];
  if(!name||!s.login)return;
  const box=el('div','login-help');box.append(el('strong','login-heading',name+' 登录信息'));
  for(const [label,key] of [['账号','username'],['密码','password']]){
   const row=el('div','login-row'),button=el('button','copy','复制'+label);button.type='button';button.setAttribute('aria-label','复制 '+name+' '+label);button.onclick=()=>copy(s.login[key],label);
-  row.append(el('span','',label),el('code','',s.login[key]),button);box.append(row);
+  row.append(el('span','',label),el('code','',wechat&&key==='password'?'••••••••':s.login[key]),button);box.append(row);
  }
  card.append(box);
 }

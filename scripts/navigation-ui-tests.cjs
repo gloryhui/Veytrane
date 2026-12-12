@@ -419,8 +419,38 @@ async function hostScenario({name,host,hostSource,bootstrapHost=null,assertEdita
    assert.equal(card.querySelector('.service-extra').open,true);
    assert.equal(card.querySelectorAll('.login-help .login-row').length,2);
    assert.equal(card.querySelectorAll('.login-help button').length,2);
+   const chromiumPassword=[...card.querySelectorAll('.login-row')].find(row=>row.querySelector('span').textContent==='密码').querySelector('code');
+   assert.equal(chromiumPassword.textContent,chromium.login.password);
    if(priorLogin===undefined)delete chromium.login;else chromium.login=priorLogin;
    ui('manage-refresh').click();await flush();
+  });
+  await check('WeChat password stays masked while copy uses the stored value',async()=>{
+   const base=navigation.services.find(service=>service.remote&&!isNodeService(service));
+   const wechat={...base,id:'fixture-wechat-selkies',serviceId:'wechat-selkies',title:'微信远程桌面',name:'微信远程桌面',description:'',category:'应用',protocol:'https',url:'https://localhost:49001/',listen:'127.0.0.1:49001',target:'127.0.0.1:49001',remoteLabel:'远端 Ubuntu',peerName:'Ubuntu',peerPlatform:'linux',peerNodeId:ubuntuPeer,targetSource:null,authorizedDirectoryVerified:true,targetVerified:true,remoteConfigVerified:true,enabled:true,autoStart:false,remote:true,login:{username:'fixture-wechat-user',password:'fixture-wechat-password'}};
+   let copied='';
+   const priorClipboard=window.navigator.clipboard;
+   const secureContext=Object.getOwnPropertyDescriptor(window,'isSecureContext');
+   Object.defineProperty(window.navigator,'clipboard',{configurable:true,value:{writeText:async value=>{copied=value}}});
+   Object.defineProperty(window,'isSecureContext',{configurable:true,value:true});
+   navigation.services.push(wechat);
+   try{
+    peerButton(ubuntuPeer).click();ui('manage-refresh').click();await flush();
+    const card=document.querySelector('[data-service-id="wechat-selkies"]');
+    assert.ok(card);
+    card.querySelector('.service-extra').open=true;
+    const rows=[...card.querySelectorAll('.login-help .login-row')];
+    const passwordRow=rows.find(row=>row.querySelector('span').textContent==='密码');
+    assert.equal(rows.length,2);assert.ok(passwordRow);
+    assert.equal(passwordRow.querySelector('code').textContent,'••••••••');
+    assert.ok(!card.textContent.includes(wechat.login.password));
+    passwordRow.querySelector('button').click();await flush();
+    assert.equal(copied,wechat.login.password);
+   }finally{
+    navigation.services.splice(navigation.services.indexOf(wechat),1);
+    if(priorClipboard===undefined)delete window.navigator.clipboard;else Object.defineProperty(window.navigator,'clipboard',{configurable:true,value:priorClipboard});
+    if(secureContext===undefined)delete window.isSecureContext;else Object.defineProperty(window,'isSecureContext',secureContext);
+    ui('manage-refresh').click();await flush();
+   }
   });
   await check('theme changes preserve the selected machine, search, editor draft and monitoring',async()=>{
    peerButton(windowsPeer).click();filterButton('应用').click();

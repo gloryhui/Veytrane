@@ -189,6 +189,8 @@ python3 scripts/update-service-navigation.py --ssh-host ubuntu
 
 启用 Mac 私有登录标记后，Chromium、RustFS 登录信息和当前 DSH token 只写入私有页。POSIX 权限为 `0600`，Windows 使用当前用户 ACL；仓库模板不带真实凭据。
 
+微信远程桌面使用 `show-wechat-selkies-login`。macOS、Windows、Linux 配置可信 `remote` 时均可启用。旧交接分支中的 `show-wechat-login` 不属于主线支持，需改用 `show-wechat-selkies-login`。仅对已启用、协议为 HTTPS、授权服务目录包含 `wechat-selkies` 且远端节点与目标均核验的映射读取凭据。读取时核对容器由主线 `~/app/docker-deployments/wechat-selkies/compose.yaml` 管理，并核对容器发布的 HostIp/HostPort 与当前目标一致。密码默认显示为圆点，复制按钮仍复制原值。失败时保留原私有页和文件 ACL。该标记不影响其他登录凭据。
+
 ## 管理操作
 
 三个平台从 `http://127.0.0.1:3001/` 使用管理功能。HTML 和 API 都由 Agent 的 Rust 宿主直接提供，HTTP 只监听本机回环。

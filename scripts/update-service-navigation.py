@@ -444,6 +444,21 @@ def _read_remote_secret(config, script, label):
     return {"username": value["username"], "password": value["password"]}
 
 
+def _wechat_login_service(services):
+    return next((
+        service for service in services
+        if service.get("serviceId") == "wechat-selkies"
+        and service.get("remote") is True
+        and service.get("protocol") == "https"
+        and service.get("enabled") is True
+        and service.get("remoteConfigVerified") is True
+        and service.get("targetVerified") is True
+        and service.get("peerNodeId")
+        and isinstance(service.get("target"), str)
+        and ":" in service["target"]
+    ), None)
+
+
 def read_wechat_selkies_login(config, target):
     target_host, target_port = target.rsplit(":", 1)
     target_host = json.dumps(target_host)
@@ -496,7 +511,7 @@ def atomic_write(path, text, private=False):
             os.unlink(temporary)
 
 
-def write_private_navigation(config, html, data, *, force=False):
+def write_private_navigation(config, html, data, *, local, force=False):
     private_root = Path(config["page"]).expanduser().parent
     markers = {
         "chromium": private_root / "show-chromium-login",
@@ -504,8 +519,12 @@ def write_private_navigation(config, html, data, *, force=False):
         "rustfs": private_root / "show-rustfs-login",
         "wechat_selkies": private_root / "show-wechat-selkies-login",
     }
-    credentials_enabled = config["platform"] == "macos" and config.get("remote") is not None
-    active_markers = markers if credentials_enabled else {}
+    mac_credentials_enabled = config.get("platform") == "macos" and config.get("remote") is not None
+    active_markers = {
+        key: markers[key] for key in ("chromium", "dsh", "rustfs")
+    } if mac_credentials_enabled else {}
+    if config.get("platform") in ("macos", "windows", "linux") and config.get("remote") is not None:
+        active_markers["wechat_selkies"] = markers["wechat_selkies"]
     if not force and not any(path.is_file() for path in active_markers.values()):
         return False
     try:
@@ -537,15 +556,12 @@ if not username or not password:
 print(json.dumps({"username": username, "password": password}))
 '''
         by_id["rustfs-console"]["login"] = _read_remote_secret(config, script, "RustFS login lookup")
-    if active_markers.get("wechat_selkies", Path()).is_file() and "wechat-selkies" in by_id:
-        service = next((
-            item for item in private["services"]
-            if item.get("serviceId") == "wechat-selkies"
-            and item.get("remoteConfigVerified") is True
-            and item.get("targetVerified") is True
-        ), None)
+    if active_markers.get("wechat_selkies", Path()).is_file():
+        service = _wechat_login_service(private["services"])
         if service:
-            service["login"] = read_wechat_selkies_login(config, service["target"])
+            catalog = read_authorized_catalog(local, service["peerNodeId"])
+            if "wechat-selkies" in catalog:
+                service["login"] = read_wechat_selkies_login(config, service["target"])
     if active_markers.get("dsh", Path()).is_file() and "dsh" in by_id:
         service = by_id["dsh"]
         url = urlsplit(service["url"])
@@ -598,12 +614,12 @@ def generate(config, *, output=None, node_json=None, node_cli=None, template=DEF
     private_path = Path(config["page"]).expanduser()
     same_path = output_path.resolve(strict=False) == private_path.resolve(strict=False)
     if same_path:
-        write_private_navigation(config, rendered, data, force=True)
+        write_private_navigation(config, rendered, data, local=local, force=True)
         print(f"Updated private navigation {output_path}: {len(services)} entries; private permissions applied")
     else:
         atomic_write(output_path, rendered)
         print(f"Updated {output_path}: {len(services)} entries; no credentials included")
-        if write_private_navigation(config, rendered, data):
+        if write_private_navigation(config, rendered, data, local=local):
             print("Updated private local navigation; private permissions applied")
     return data
 
