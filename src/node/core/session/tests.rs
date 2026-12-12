@@ -2607,6 +2607,55 @@ async fn passive_peer_uses_same_registration_and_third_peer_progresses() {
 }
 
 #[tokio::test]
+async fn pending_lookup_survives_silent_signal_socket_past_normal_lookup_timeout() {
+    let (address, server) = start_local_server().await;
+    let late = Identity::generate();
+    let peer = late.node_id();
+    let mut config = local_config(address);
+    config.test_signal_silence =
+        Some(crate::node::core::network_state::PEER_LOOKUP_TIMEOUT + Duration::from_secs(2));
+    let mut waiting = config.wait_for_online(peer);
+    let (client, mut events) = spawn(Identity::generate(), config).unwrap();
+    wait_signal_online(&mut events).await;
+    client.connect_peer(peer).unwrap();
+    time::timeout(Duration::from_secs(5), waiting.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    let generation = waiting.borrow_and_update().unwrap();
+    time::timeout(Duration::from_secs(23), async {
+        loop {
+            match events.recv().await.unwrap() {
+                SessionEvent::Diagnostic(detail) if detail.contains("信令心跳响应超时") => {
+                    break;
+                }
+                SessionEvent::PeerState {
+                    state: PeerLifecycle::Failed(reason),
+                    ..
+                } => panic!("pending lookup expired: {reason}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    wait_signal_online(&mut events).await;
+    time::timeout(Duration::from_secs(3), async {
+        while *waiting.borrow_and_update() != Some(generation) {
+            waiting.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let (remote, _remote_events) = spawn(late, local_config(address)).unwrap();
+    wait_connected(&mut events, &[peer]).await;
+    client.shutdown();
+    remote.shutdown();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
 async fn rejected_lookup_does_not_cancel_another_pending_device() {
     let (address, server) = start_local_server_with(SignalServerConfig {
         max_pending_lookups: 1,

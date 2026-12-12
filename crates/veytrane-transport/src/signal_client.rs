@@ -683,10 +683,13 @@ impl SignalingClient {
     /// Callers that use this API must route every returned event; selectively waiting
     /// for one peer and discarding other messages can lose passive offers.
     pub async fn next_event(&mut self) -> Result<SignalMessage> {
-        self.events
-            .recv()
-            .await
-            .ok_or_else(|| Error::Discovery("信令服务器断开了连接".into()))
+        tokio::select! {
+            biased;
+            message = self.events.recv() => {
+                message.ok_or_else(|| Error::Discovery("信令服务器断开了连接".into()))
+            }
+            _ = self.outgoing.closed() => Err(Error::Discovery("信令写入通道已关闭".into())),
+        }
     }
 
     /// 查询对端候选地址。

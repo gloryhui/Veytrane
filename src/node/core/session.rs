@@ -62,6 +62,8 @@ mod direct;
 #[cfg(test)]
 mod direct_tests;
 mod recovery;
+mod signaling;
+use signaling::{enqueue_pending_lookups, schedule_reconnect};
 #[cfg(test)]
 mod test_support;
 use business::{BusinessContext, BusinessHandler};
@@ -231,6 +233,8 @@ pub struct NodeSessionConfig {
     pub signal_server: String,
     pub signal_tls: Option<crate::discovery::signal_tls::SignalTlsClient>,
     online_wait: Option<(NodeId, watch::Sender<Option<u64>>)>,
+    #[cfg(test)]
+    test_signal_silence: Option<Duration>,
     pub remote_auth: Option<RemoteVerifier>,
     pub trusted_devices: Vec<crate::node::core::trusted_devices::TrustedDevice>,
     #[cfg(test)]
@@ -265,6 +269,8 @@ impl NodeSessionConfig {
             signal_server: signal_server.into(),
             signal_tls: None,
             online_wait: None,
+            #[cfg(test)]
+            test_signal_silence: None,
             remote_auth: None,
             trusted_devices: Vec::new(),
             #[cfg(test)]
@@ -1819,6 +1825,11 @@ async fn run_session<B>(
         HashMap::new();
     let mut queued_lookups: VecDeque<(NodeId, u64)> = VecDeque::new();
     let mut signal: Option<SignalingClient> = None;
+    let mut heartbeat = signaling::Heartbeat::new();
+    #[cfg(test)]
+    if let Some(timeout) = config.test_signal_silence {
+        heartbeat.set_test_timeout(timeout);
+    }
     let mut active_relay_server = config.network.relay_server.clone();
     let mut signal_server = config.signal_server;
     let mut signal_tls = config.signal_tls;
@@ -1880,6 +1891,9 @@ async fn run_session<B>(
                     || manually_disconnected.contains(peer)
                     || resource_policy.borrow().for_peer(*peer).disabled)
             {
+                if signal.is_none() && !signal_server.trim().is_empty() {
+                    peers.renew_pending_lookup(*peer, generation);
+                }
                 sender.send_replace(None);
             }
         }
@@ -1929,12 +1943,7 @@ async fn run_session<B>(
                     None => std::future::pending::<()>().await,
                 }
             } => Wake::QueueChanged,
-            message = async {
-                match signal.as_mut() {
-                    Some(client) => client.next_event().await,
-                    None => std::future::pending::<Result<SignalMessage>>().await,
-                }
-            } => Wake::Signal(message),
+            message = heartbeat.receive(signal.as_mut(), signal_generation) => Wake::Signal(message),
             input = inputs.recv() => Wake::Input(input),
             message = async {
                 match discovery.as_ref() {
@@ -3169,7 +3178,7 @@ async fn run_session<B>(
                                 .await
                                 .is_err()
                             {
-                                queued_lookups.push_back((peer, generation));
+                                enqueue_pending_lookups(&peers, &mut queued_lookups);
                                 signal = None;
                                 schedule_reconnect(
                                     &events,
@@ -3554,7 +3563,7 @@ async fn run_session<B>(
                         .await
                         .is_err()
                     {
-                        queued_lookups.push_back((peer, generation));
+                        enqueue_pending_lookups(&peers, &mut queued_lookups);
                         signal = None;
                         schedule_reconnect(
                             &events,
@@ -4480,6 +4489,7 @@ async fn run_session<B>(
                         if let Some(short_id) = client.short_id() {
                             let _ = events.send(SessionEvent::ShortIdRegistered(short_id)).await;
                         }
+                        heartbeat.registered();
                         signal = Some(*client);
                         reconnect_attempt = 0;
                         reconnect_sleep = None;
@@ -4506,7 +4516,7 @@ async fn run_session<B>(
                             .await
                             {
                                 warn!(%error, "发送待处理 lookup 失败");
-                                queued_lookups.push_front((peer, generation));
+                                enqueue_pending_lookups(&peers, &mut queued_lookups);
                                 signal = None;
                                 schedule_reconnect(
                                     &events,
@@ -6239,40 +6249,6 @@ fn start_signal_connect(
             .send(SessionInput::SignalConnected { generation, result })
             .await;
     }));
-}
-
-fn enqueue_pending_lookups(peers: &PeerRegistry, queued_lookups: &mut VecDeque<(NodeId, u64)>) {
-    for pending in peers.pending_peers() {
-        if !queued_lookups.contains(&pending) {
-            queued_lookups.push_back(pending);
-        }
-    }
-}
-
-async fn schedule_reconnect(
-    events: &SessionEvents,
-    attempt: &mut u32,
-    sleep: &mut Option<Pin<Box<Sleep>>>,
-    detail: String,
-) {
-    let jitter = i32::from(rand::random::<u16>() % 401) - 200;
-    let delay = reconnect_delay(*attempt, jitter);
-    *attempt = attempt.saturating_add(1);
-    *sleep = Some(Box::pin(time::sleep(delay)));
-    let _ = events
-        .send(SessionEvent::Diagnostic(format!(
-            "信令已断开，将在 {:.1} 秒后重试：{detail}",
-            delay.as_secs_f32()
-        )))
-        .await;
-    emit_lifecycle(
-        events,
-        NetworkLifecycle::ReconnectingSignal {
-            attempt: *attempt,
-            delay,
-        },
-    )
-    .await;
 }
 
 async fn emit_lifecycle(events: &SessionEvents, lifecycle: NetworkLifecycle) {

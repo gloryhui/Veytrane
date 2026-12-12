@@ -187,6 +187,7 @@ impl SignalMessage {
         Ok(postcard::from_bytes(bytes)?)
     }
 
+    #[cfg(any(feature = "signal-tls", test))]
     pub(crate) fn encode_request(&self, generation: Option<u64>) -> Result<Vec<u8>> {
         match generation {
             Some(generation) => Ok(postcard::to_allocvec(&(self, LOOKUP_TAG, generation))?),

@@ -147,6 +147,15 @@ impl PeerRegistry {
             .collect()
     }
 
+    pub fn renew_pending_lookup(&mut self, peer: NodeId, generation: u64) {
+        if let Some(record) = self.peers.get_mut(&peer)
+            && record.generation == generation
+            && record.state == PeerLifecycle::PeerPending
+        {
+            record.started = tokio::time::Instant::now();
+        }
+    }
+
     pub fn expired_lookups(&self, now: tokio::time::Instant) -> Vec<(NodeId, u64)> {
         self.peers
             .iter()
