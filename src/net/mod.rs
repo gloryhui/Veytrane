@@ -185,7 +185,7 @@ pub struct DirectConfig {
     pub families: NetworkFamilies,
     /// STUN 服务器列表。
     pub stun_servers: Vec<String>,
-    /// 单个 STUN 查询的超时。
+    /// 每个地址族的 STUN 解析和探测总时限。
     pub stun_timeout: Duration,
     /// 手动指定的对外地址。
     ///
@@ -595,6 +595,44 @@ fn bound_candidates(candidates: &mut Vec<Candidate>) {
     *candidates = selected;
 }
 
+fn stun_slice(deadline: tokio::time::Instant, remaining: usize) -> Duration {
+    deadline.saturating_duration_since(tokio::time::Instant::now())
+        / u32::try_from(remaining).unwrap_or(u32::MAX).max(1)
+}
+
+async fn resolve_stun_servers(
+    config: &DesktopNetworkConfig,
+    family: AddressFamily,
+    _local: SocketAddr,
+    _peer: Option<NodeId>,
+) -> Vec<SocketAddr> {
+    let deadline = tokio::time::Instant::now() + config.stun_timeout / 2;
+    let mut servers = Vec::new();
+    let mut specs = config.stun_servers.iter();
+    while let Some(spec) = specs.next() {
+        let timeout = stun_slice(deadline, specs.len() + 1);
+        if timeout.is_zero() {
+            break;
+        }
+        #[cfg(feature = "node-runtime")]
+        let started = Instant::now();
+        let resolution = tokio::time::timeout(timeout, resolve_server_for(spec, family)).await;
+        #[cfg(feature = "node-runtime")]
+        probe_diagnostics::stun_dns(_peer, family, _local, started.elapsed(), &resolution);
+        match resolution {
+            Ok(Ok(addresses)) => {
+                for address in addresses {
+                    if !servers.contains(&address) {
+                        servers.push(address);
+                    }
+                }
+            }
+            other => warn!(%spec, %family, error = ?other, "解析 STUN 服务器失败，跳过"),
+        }
+    }
+    servers
+}
+
 async fn prepare_path(
     family: AddressFamily,
     config: &DesktopNetworkConfig,
@@ -621,15 +659,15 @@ async fn prepare_path(
         Level::Info,
         format_args!("{family} UDP 已绑定 {local_addr}"),
     );
+    let stun_started = tokio::time::Instant::now();
+    let deadline = stun_started + config.stun_timeout;
+    let servers = resolve_stun_servers(config, family, local_addr, _log_peer).await;
+    #[cfg(feature = "node-runtime")]
+    if servers.is_empty() {
+        probe_diagnostics::stun_unavailable(_log_peer, family, local_addr, stun_started.elapsed());
+    }
     let (public_addr, mapping, mapping_probe) = if family == AddressFamily::Ipv4 {
-        let report = probe_public_addr(
-            &socket,
-            &config.stun_servers,
-            config.stun_timeout,
-            local_addr,
-            _log_peer,
-        )
-        .await?;
+        let report = probe_public_addr(&socket, &servers, deadline, local_addr, _log_peer).await?;
         let addr = report
             .as_ref()
             .and_then(|r| r.observations.first())
@@ -640,66 +678,39 @@ async fn prepare_path(
             .unwrap_or(MappingBehavior::Unknown);
         (addr, Some(mapping), report)
     } else {
-        #[cfg(feature = "node-runtime")]
-        let stun_started = Instant::now();
         let mut observation = None;
-        #[cfg(feature = "node-runtime")]
-        if config.stun_servers.is_empty() {
-            probe_diagnostics::stun_unavailable(
-                _log_peer,
-                family,
-                local_addr,
-                stun_started.elapsed(),
-            );
-        }
-        for spec in &config.stun_servers {
-            #[cfg(feature = "node-runtime")]
-            let resolve_started = Instant::now();
-            let resolution =
-                tokio::time::timeout(config.stun_timeout, resolve_server_for(spec, family)).await;
-            #[cfg(feature = "node-runtime")]
-            probe_diagnostics::stun_dns(
-                _log_peer,
-                family,
-                local_addr,
-                resolve_started.elapsed(),
-                &resolution,
-            );
-            if let Ok(Ok(servers)) = resolution {
-                for server in servers {
-                    #[cfg(feature = "node-runtime")]
-                    let probe_started = Instant::now();
-                    let probe_result =
-                        query_binding_with(&socket, server, config.stun_timeout).await;
-                    #[cfg(feature = "node-runtime")]
-                    probe_diagnostics::stun_binding_probe(
-                        _log_peer,
-                        family,
-                        local_addr,
-                        server,
-                        probe_started.elapsed(),
-                        &probe_result,
-                    );
-                    match probe_result {
-                        Ok(result) => {
-                            observation = Some(result.mapped_addr);
-                            #[cfg(feature = "node-runtime")]
-                            record(
-                                _log_peer,
-                                None,
-                                Level::Info,
-                                format_args!("STUN 观测到 {local_addr} → {}", result.mapped_addr),
-                            );
-                            break;
-                        }
-                        Err(error) => {
-                            debug!(%server, %error, "IPv6 STUN observation failed; Host candidates remain usable")
-                        }
-                    }
-                }
-            }
-            if observation.is_some() {
+        for (index, &server) in servers.iter().enumerate() {
+            let timeout = stun_slice(deadline, servers.len() - index);
+            if timeout.is_zero() {
                 break;
+            }
+            #[cfg(feature = "node-runtime")]
+            let probe_started = Instant::now();
+            let probe_result = query_binding_with(&socket, server, timeout).await;
+            #[cfg(feature = "node-runtime")]
+            probe_diagnostics::stun_binding_probe(
+                _log_peer,
+                family,
+                local_addr,
+                server,
+                probe_started.elapsed(),
+                &probe_result,
+            );
+            match probe_result {
+                Ok(result) => {
+                    observation = Some(result.mapped_addr);
+                    #[cfg(feature = "node-runtime")]
+                    record(
+                        _log_peer,
+                        None,
+                        Level::Info,
+                        format_args!("STUN 观测到 {local_addr} → {}", result.mapped_addr),
+                    );
+                    break;
+                }
+                Err(error) => {
+                    debug!(%server, %error, "IPv6 STUN observation failed; Host candidates remain usable")
+                }
             }
         }
         (observation, None, None)
@@ -800,50 +811,23 @@ async fn resolve_peer_waiting(
 /// 跑 RFC 5780 mapping probing，拿到公网映射和有证据支撑的 NAT 映射行为。
 async fn probe_public_addr(
     socket: &UdpSocket,
-    stun_servers: &[String],
-    stun_timeout: Duration,
+    servers: &[SocketAddr],
+    deadline: tokio::time::Instant,
     _local_addr: SocketAddr,
     _log_peer: Option<NodeId>,
 ) -> Result<Option<MappingProbe>> {
-    #[cfg(feature = "node-runtime")]
-    let stun_started = Instant::now();
-    if stun_servers.is_empty() {
-        info!("没有配置 STUN 服务器，跳过公网探测");
-        #[cfg(feature = "node-runtime")]
-        probe_diagnostics::stun_unavailable(
-            _log_peer,
-            AddressFamily::Ipv4,
-            _local_addr,
-            stun_started.elapsed(),
-        );
+    if servers.is_empty() {
         return Ok(None);
     }
-
-    let mut servers = Vec::new();
-    for spec in stun_servers {
-        #[cfg(feature = "node-runtime")]
-        let resolve_started = Instant::now();
-        let resolution =
-            tokio::time::timeout(stun_timeout, resolve_server_for(spec, AddressFamily::Ipv4)).await;
-        #[cfg(feature = "node-runtime")]
-        probe_diagnostics::stun_dns(
-            _log_peer,
-            AddressFamily::Ipv4,
-            _local_addr,
-            resolve_started.elapsed(),
-            &resolution,
-        );
-        match resolution {
-            Ok(Ok(addresses)) => servers.extend(addresses),
-            other => warn!(%spec, error = ?other, "解析 IPv4 STUN 服务器失败，跳过"),
-        }
-    }
-
     let mut fallback = None;
-    for server in servers {
+    for (index, &server) in servers.iter().enumerate() {
+        let timeout = stun_slice(deadline, servers.len() - index);
+        if timeout.is_zero() {
+            break;
+        }
         #[cfg(feature = "node-runtime")]
         let probe_started = Instant::now();
-        let probe_result = probe_rfc5780(socket, server, stun_timeout).await;
+        let probe_result = probe_rfc5780(socket, server, timeout).await;
         #[cfg(feature = "node-runtime")]
         probe_diagnostics::stun_mapping_probe(
             _log_peer,
@@ -996,6 +980,62 @@ pub fn endpoint_for_socket(socket: StdUdpSocket) -> Result<quinn::Endpoint> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stun_budget_leaves_time_for_backup_and_keeps_partial_evidence() {
+        use crate::nat::stun::{Attribute, Message, MessageClass, Method};
+
+        let mut silent = Vec::new();
+        for _ in 0..3 {
+            silent.push(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        }
+        let backup = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut servers: Vec<_> = silent
+            .iter()
+            .map(|socket| socket.local_addr().unwrap().to_string())
+            .collect();
+        servers.insert(2, backup.local_addr().unwrap().to_string());
+        let mapped = "198.51.100.7:40000".parse().unwrap();
+        let responder = tokio::spawn(async move {
+            let mut buffer = [0; 1500];
+            let (length, from) = backup.recv_from(&mut buffer).await.unwrap();
+            let request = Message::decode(&buffer[..length]).unwrap();
+            let response = Message {
+                method: Method::Binding,
+                class: MessageClass::SuccessResponse,
+                transaction_id: request.transaction_id,
+                attributes: vec![Attribute::XorMappedAddress(mapped)],
+            };
+            backup.send_to(&response.encode(), from).await.unwrap();
+            from.port()
+        });
+        let config = DesktopNetworkConfig {
+            families: NetworkFamilies::Ipv4Only,
+            stun_servers: servers,
+            stun_timeout: Duration::from_millis(400),
+            include_loopback: true,
+            ..Default::default()
+        };
+        let network =
+            tokio::time::timeout(config.stun_timeout * 2, prepare_desktop_network(&config))
+                .await
+                .expect("STUN servers must share a single deadline")
+                .unwrap();
+        let path = network.path(AddressFamily::Ipv4).unwrap();
+        assert_eq!(path.public_addr, Some(mapped));
+        assert_eq!(path.mapping, Some(MappingBehavior::Unknown));
+        assert_eq!(responder.await.unwrap(), path.local_addr.port());
+        assert!(
+            path.local_candidates
+                .contains(&Candidate::reflexive(mapped))
+        );
+        assert!(path.local_candidates.contains(&Candidate::host(
+            AddressFamily::Ipv4.loopback(path.local_addr.port())
+        )));
+        network.close();
+        network.wait_idle().await;
+    }
+
     #[tokio::test]
     async fn independent_family_bind_failures_and_both_fail_closed() {
         if !family::ipv6_test_available() {

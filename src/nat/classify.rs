@@ -182,8 +182,13 @@ pub async fn probe_rfc5780(
     primary: SocketAddr,
     timeout: Duration,
 ) -> Result<MappingProbe> {
+    let deadline = tokio::time::Instant::now() + timeout;
     probe_rfc5780_with(socket.local_addr()?, primary, |server| {
-        query_binding_with(socket, server, timeout)
+        query_binding_with(
+            socket,
+            server,
+            deadline.saturating_duration_since(tokio::time::Instant::now()),
+        )
     })
     .await
 }

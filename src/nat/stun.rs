@@ -639,10 +639,15 @@ pub async fn query_binding_with_change(
     let request =
         Message::binding_request_with_change(transaction_id, change_ip, change_port).encode();
 
-    socket.send_to(&request, server).await?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    if timeout.is_zero() {
+        return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+    }
+    tokio::time::timeout_at(deadline, socket.send_to(&request, server))
+        .await
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
 
     let mut buffer = vec![0u8; 1500];
-    let deadline = tokio::time::Instant::now() + timeout;
 
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());

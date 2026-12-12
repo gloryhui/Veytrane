@@ -121,6 +121,7 @@ impl<'a> Observation<'a> {
             self.stage,
             self.outcome,
             Metrics {
+                family: Some(self.family),
                 elapsed_ms: Some(elapsed_ms(self.elapsed)),
                 count: self.count.map(metric_count),
                 os_error: self.os_error,
