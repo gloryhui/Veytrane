@@ -10,7 +10,7 @@ use std::{
     future::Future,
     net::SocketAddr,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     net::TcpListener,
@@ -22,10 +22,78 @@ use veytrane_transport::{
     identity::NodeId,
 };
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ForwardStage {
+    Listener,
+    Wait,
+    Open,
+    Bridge,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ForwardOutcome {
+    Ready,
+    Failed,
+    Timeout,
+    Unavailable,
+}
+
+pub struct ForwardEvent<'a> {
+    pub peer: Option<NodeId>,
+    pub stable_id: Option<usize>,
+    pub rule: Option<&'a str>,
+    pub stage: ForwardStage,
+    pub outcome: ForwardOutcome,
+    pub elapsed: Option<Duration>,
+    pub os_error: Option<i32>,
+    pub count: Option<u64>,
+}
+
+pub type ForwardObserver = dyn for<'a> Fn(ForwardEvent<'a>) + Send + Sync;
+
+#[derive(Clone)]
+struct PeerDiagnostic {
+    peer: NodeId,
+    observer: Arc<ForwardObserver>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn notify(
+    diagnostic: Option<&PeerDiagnostic>,
+    rule: &str,
+    stable_id: Option<usize>,
+    stage: ForwardStage,
+    outcome: ForwardOutcome,
+    elapsed: Option<Duration>,
+    os_error: Option<i32>,
+    count: Option<u64>,
+) {
+    if let Some(diagnostic) = diagnostic {
+        (diagnostic.observer)(ForwardEvent {
+            peer: Some(diagnostic.peer),
+            stable_id,
+            rule: Some(rule),
+            stage,
+            outcome,
+            elapsed,
+            os_error,
+            count,
+        });
+    }
+}
+
+fn os_error(error: &Error) -> Option<i32> {
+    match error {
+        Error::Io(error) => error.raw_os_error(),
+        _ => None,
+    }
+}
+
 #[derive(Clone)]
 pub struct PeerConnection {
     updates: watch::Receiver<Option<quinn::Connection>>,
     reconnect: Arc<dyn Fn() -> Result<()> + Send + Sync>,
+    diagnostic: Option<PeerDiagnostic>,
 }
 
 impl PeerConnection {
@@ -36,7 +104,21 @@ impl PeerConnection {
         Self {
             updates,
             reconnect: Arc::new(reconnect),
+            diagnostic: None,
         }
+    }
+
+    pub fn with_diagnostic(mut self, peer: NodeId, observer: Arc<ForwardObserver>) -> Self {
+        self.diagnostic = Some(PeerDiagnostic { peer, observer });
+        self
+    }
+
+    fn stable_id(&self) -> Option<usize> {
+        self.updates
+            .borrow()
+            .as_ref()
+            .filter(|connection| connection.close_reason().is_none())
+            .map(|connection| connection.stable_id())
     }
 }
 
@@ -60,6 +142,7 @@ struct RuleStatus {
 struct Route {
     peer: PeerConnection,
     service: String,
+    rule: String,
 }
 struct Running {
     listen: SocketAddr,
@@ -113,19 +196,51 @@ impl ForwardManager {
                         && (r.auto_start || self.active.contains_key(&r.id))))
         }) {
             let peer = resolve(NodeId::from_hex(&rule.peer_node_id)?).await?;
+            let diagnostic = peer.diagnostic.clone();
             let service = service_ids
                 .get(&rule.id)
                 .ok_or_else(|| Error::Protocol("转发缺少服务 ID".into()))?
                 .clone();
-            let route = Route { peer, service };
+            let route = Route {
+                peer,
+                service,
+                rule: rule.id.clone(),
+            };
             if self
                 .active
                 .get(&rule.id)
                 .is_none_or(|old| old.listen != rule.listen || old.task.is_finished())
             {
                 // A port swap cannot be prepared while its previous listener owns it.
-                plan.additions
-                    .insert(rule.id.clone(), TcpListener::bind(rule.listen).await?);
+                let started = Instant::now();
+                match TcpListener::bind(rule.listen).await {
+                    Ok(listener) => {
+                        notify(
+                            diagnostic.as_ref(),
+                            &rule.id,
+                            None,
+                            ForwardStage::Listener,
+                            ForwardOutcome::Ready,
+                            Some(started.elapsed()),
+                            None,
+                            None,
+                        );
+                        plan.additions.insert(rule.id.clone(), listener);
+                    }
+                    Err(error) => {
+                        notify(
+                            diagnostic.as_ref(),
+                            &rule.id,
+                            None,
+                            ForwardStage::Listener,
+                            ForwardOutcome::Failed,
+                            Some(started.elapsed()),
+                            error.raw_os_error(),
+                            None,
+                        );
+                        return Err(error.into());
+                    }
+                }
             }
             plan.desired.insert(rule.id.clone(), (rule.listen, route));
         }
@@ -165,6 +280,7 @@ impl ForwardManager {
             let errors = error.clone();
             let owner = self.owner.clone();
             let slots = Arc::new(Semaphore::new(DEFAULT_MAX_TUNNEL_STREAMS));
+            let rule = id.clone();
             let task = tokio::spawn(async move {
                 loop {
                     tokio::select! {
@@ -179,17 +295,43 @@ impl ForwardManager {
                             let (tcp, _) = match accepted {
                                 Ok(connection) => connection,
                                 Err(error) => {
+                                    let stable_id = current.borrow().peer.stable_id();
+                                    let diagnostic = current.borrow().peer.diagnostic.clone();
+                                    notify(
+                                        diagnostic.as_ref(),
+                                        &rule,
+                                        stable_id,
+                                        ForwardStage::Listener,
+                                        ForwardOutcome::Failed,
+                                        None,
+                                        error.raw_os_error(),
+                                        None,
+                                    );
                                     *errors.lock().unwrap() =
                                         Some(error.to_string().chars().take(256).collect());
                                     break;
                                 }
                             };
                             let Ok(permit) = slots.clone().try_acquire_owned() else {
+                                let stable_id = current.borrow().peer.stable_id();
+                                let diagnostic = current.borrow().peer.diagnostic.clone();
+                                notify(
+                                    diagnostic.as_ref(),
+                                    &rule,
+                                    stable_id,
+                                    ForwardStage::Wait,
+                                    ForwardOutcome::Unavailable,
+                                    None,
+                                    None,
+                                    None,
+                                );
                                 *errors.lock().unwrap() = Some("单规则TCP并发已满".into());
                                 continue;
                             };
                             let route = current.borrow().clone();
                             let flow_errors = errors.clone();
+                            let diagnostic = route.peer.diagnostic.clone();
+                            let stable_id = route.peer.stable_id();
                             if !owner.spawn(async move {
                                 let _permit = permit;
                                 if let Err(error) = open(tcp, route).await {
@@ -197,6 +339,16 @@ impl ForwardManager {
                                         Some(error.to_string().chars().take(256).collect());
                                 }
                             }) {
+                                notify(
+                                    diagnostic.as_ref(),
+                                    &rule,
+                                    stable_id,
+                                    ForwardStage::Wait,
+                                    ForwardOutcome::Unavailable,
+                                    None,
+                                    None,
+                                    Some(owner.active() as u64),
+                                );
                                 *errors.lock().unwrap() = Some("节点TCP并发已满或正在退出".into());
                             }
                         }
@@ -257,15 +409,27 @@ impl ForwardManager {
     }
 }
 async fn open(tcp: tokio::net::TcpStream, route: Route) -> Result<()> {
+    let diagnostic = route.peer.diagnostic.clone();
+    let wait_started = Instant::now();
     let mut updates = route.peer.updates;
-    if updates
+    let needs_reconnect = updates
         .borrow()
         .as_ref()
-        .is_none_or(|c| c.close_reason().is_some())
-    {
-        (route.peer.reconnect)()?;
+        .is_none_or(|c| c.close_reason().is_some());
+    if needs_reconnect && let Err(error) = (route.peer.reconnect)() {
+        notify(
+            diagnostic.as_ref(),
+            &route.rule,
+            None,
+            ForwardStage::Wait,
+            ForwardOutcome::Failed,
+            Some(wait_started.elapsed()),
+            os_error(&error),
+            None,
+        );
+        return Err(error);
     }
-    let connection = tokio::time::timeout(Duration::from_secs(20), async {
+    let connection = match tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             if let Some(connection) = updates
                 .borrow()
@@ -282,7 +446,105 @@ async fn open(tcp: tokio::net::TcpStream, route: Route) -> Result<()> {
         }
     })
     .await
-    .map_err(|_| Error::Transport("等待对端认证超时，请先连接设备".into()))??;
-    let stream = crate::services::open_tcp(&connection, &route.service).await?;
-    bridge_tcp(tcp, stream.send, stream.recv).await
+    {
+        Ok(Ok(connection)) => connection,
+        Ok(Err(error)) => {
+            notify(
+                diagnostic.as_ref(),
+                &route.rule,
+                None,
+                ForwardStage::Wait,
+                ForwardOutcome::Failed,
+                Some(wait_started.elapsed()),
+                os_error(&error),
+                None,
+            );
+            return Err(error);
+        }
+        Err(_) => {
+            notify(
+                diagnostic.as_ref(),
+                &route.rule,
+                None,
+                ForwardStage::Wait,
+                ForwardOutcome::Timeout,
+                Some(wait_started.elapsed()),
+                None,
+                None,
+            );
+            return Err(Error::Transport("等待对端认证超时，请先连接设备".into()));
+        }
+    };
+    let stable_id = Some(connection.stable_id());
+    let open_started = Instant::now();
+    let stream = match crate::services::open_tcp(&connection, &route.service).await {
+        Ok(stream) => stream,
+        Err(error) => {
+            notify(
+                diagnostic.as_ref(),
+                &route.rule,
+                stable_id,
+                ForwardStage::Open,
+                ForwardOutcome::Failed,
+                Some(open_started.elapsed()),
+                os_error(&error),
+                None,
+            );
+            return Err(error);
+        }
+    };
+    let bridge_started = Instant::now();
+    match bridge_tcp(tcp, stream.send, stream.recv).await {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            notify(
+                diagnostic.as_ref(),
+                &route.rule,
+                stable_id,
+                ForwardStage::Bridge,
+                ForwardOutcome::Failed,
+                Some(bridge_started.elapsed()),
+                os_error(&error),
+                None,
+            );
+            Err(error)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn listener_bind_failure_reports_the_rule_and_os_error_without_a_connection() {
+        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = occupied.local_addr().unwrap();
+        let peer = veytrane_transport::identity::Identity::generate().node_id();
+        let mut rule = TunnelRule::new("test", peer.to_hex(), address.port(), address);
+        rule.auto_start = true;
+        let services = HashMap::from([(rule.id.clone(), "test".to_owned())]);
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let manager = ForwardManager::default();
+        let result = manager
+            .prepare(std::slice::from_ref(&rule), &services, None, |peer| {
+                let sender = sender.clone();
+                async move {
+                    let observer = Arc::new(move |event: ForwardEvent<'_>| {
+                        assert_eq!(event.peer, Some(peer));
+                        assert!(event.stable_id.is_none());
+                        assert_eq!(event.stage, ForwardStage::Listener);
+                        assert_eq!(event.outcome, ForwardOutcome::Failed);
+                        assert!(event.os_error.is_some() && event.elapsed.is_some());
+                        sender.try_send(event.rule.unwrap().to_owned()).unwrap();
+                    });
+                    Ok(PeerConnection::new(watch::channel(None).1, || Ok(()))
+                        .with_diagnostic(peer, observer))
+                }
+            })
+            .await;
+        assert!(result.is_err());
+        assert_eq!(receiver.try_recv().unwrap(), rule.id);
+        assert!(manager.snapshot().rules.is_empty());
+    }
 }
