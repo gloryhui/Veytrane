@@ -1,4 +1,5 @@
-use super::{Backend, Problem, id, manager::Manager, platform};
+use super::manager::{LocalQueries, Manager};
+use super::{Backend, Problem, id, platform};
 use axum::{
     Json, Router,
     extract::{ConnectInfo, DefaultBodyLimit, Request, State},
@@ -15,6 +16,7 @@ use veytrane_management::paths::AgentPaths;
 #[derive(Clone)]
 struct Gateway {
     manager: Arc<Mutex<Manager>>,
+    local: Arc<LocalQueries>,
     page: std::path::PathBuf,
     host: Value,
     token: Arc<zeroize::Zeroizing<String>>,
@@ -101,6 +103,7 @@ pub async fn serve(
     let manager = Manager::new(config.clone(), host.clone(), bridge).map_err(io::Error::other)?;
     let origins = ["127.0.0.1", "localhost", "[::1]"].map(|host| format!("http://{host}:{port}"));
     let state = Gateway {
+        local: Arc::new(manager.local_queries()),
         manager: Arc::new(Mutex::new(manager)),
         page: config["page"].as_str().unwrap().into(),
         host,
@@ -294,18 +297,27 @@ async fn api(
     if !body.is_object() {
         return error(Problem::new("请求必须是 JSON 对象。"));
     }
-    let mut manager = state.manager.lock().await;
     let value = match action.as_str() {
-        "state" => manager.state(body["refreshRemote"] == true).await,
-        "logs" => manager.connection_logs(&body).await,
-        "catalog" => manager.catalog(body["peer"].as_str().unwrap_or("")).await,
-        "preview" => manager.preview(&body).await,
-        "diagnose" => manager.diagnose(body["rule"].as_str().unwrap_or("")).await,
-        "diagnostic_history" => manager.diagnostic_history(&body).await,
-        "start_diagnostics" => manager.start_diagnostics(&body).await,
-        "stop_diagnostics" => manager.stop_diagnostics(&body).await,
+        "state" if body["refreshRemote"] != true => match state.manager.try_lock() {
+            Ok(mut manager) => manager.state(false).await,
+            Err(_) => state.local.state().await,
+        },
+        "state" => state.manager.lock().await.state(true).await,
+        "logs" => state.local.connection_logs(&body).await,
+        "catalog" => {
+            let peer = body["peer"].as_str().unwrap_or("");
+            state.manager.lock().await.catalog(peer).await
+        }
+        "preview" => state.manager.lock().await.preview(&body).await,
+        "diagnose" => {
+            let rule = body["rule"].as_str().unwrap_or("");
+            state.manager.lock().await.diagnose(rule).await
+        }
+        "diagnostic_history" => state.local.diagnostic_history(&body).await,
+        "start_diagnostics" => state.local.start_diagnostics(&body).await,
+        "stop_diagnostics" => state.local.stop_diagnostics(&body).await,
         "apply" | "start" | "stop" | "restart_forward" | "reconnect" | "restart_agent" => {
-            manager.mutate(&action, &body).await
+            state.manager.lock().await.mutate(&action, &body).await
         }
         _ => return not_found().await,
     };
@@ -380,7 +392,7 @@ mod tests {
             }
         }
     }
-    fn fixture() -> (Fixture, Router) {
+    fn fixture_gateway() -> (Fixture, Gateway) {
         let root = std::env::temp_dir().join(format!("veytrane-native-navigation-{}", id()));
         std::fs::create_dir(&root).unwrap();
         let host = json!({"platform":"linux","name":"Fixture","localAdminId":"local-admin","adminUrl":"http://127.0.0.1:7789/","agentRestartSupported":true});
@@ -389,6 +401,7 @@ mod tests {
         ensure_page(&config, &host).unwrap();
         let manager = Manager::new(config, host.clone(), Arc::new(FixtureBackend)).unwrap();
         let state = Gateway {
+            local: Arc::new(manager.local_queries()),
             manager: Arc::new(Mutex::new(manager)),
             page,
             host,
@@ -397,7 +410,11 @@ mod tests {
             hosts: Arc::new(HashSet::from(["127.0.0.1:3001".to_owned()])),
             slots: Arc::new(Semaphore::new(8)),
         };
-        (Fixture(root), router(state))
+        (Fixture(root), state)
+    }
+    fn fixture() -> (Fixture, Router) {
+        let (fixture, state) = fixture_gateway();
+        (fixture, router(state))
     }
     fn request(method: Method, path: &str) -> axum::http::request::Builder {
         Request::builder()
@@ -420,6 +437,30 @@ mod tests {
             .body(Body::from(body.to_owned()))
             .unwrap()
     }
+    #[tokio::test]
+    async fn local_diagnostics_and_status_remain_available_while_management_is_busy() {
+        let (_fixture, state) = fixture_gateway();
+        let app = router(state.clone());
+        let _operation = state.manager.lock().await;
+        for (action, body) in [
+            ("state", "{}"),
+            ("logs", "{}"),
+            ("diagnostic_history", "{}"),
+            ("start_diagnostics", r#"{"seconds":30}"#),
+            ("stop_diagnostics", "{}"),
+        ] {
+            let request = navigation_post(action, "fixture-secret", body);
+            let response = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                app.clone().oneshot(connect(request, "127.0.0.1:1")),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{action}");
+        }
+    }
+
     #[tokio::test]
     async fn navigation_page_and_legacy_urls_are_served_by_rust() {
         let (_fixture, app) = fixture();

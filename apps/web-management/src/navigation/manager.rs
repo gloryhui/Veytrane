@@ -53,7 +53,23 @@ pub struct Manager {
     remote_name: String,
 }
 
+pub(super) struct LocalQueries {
+    config: Value,
+    host: Value,
+    bridge: Arc<dyn Backend>,
+    capture_control: tokio::sync::Mutex<()>,
+}
+
 impl Manager {
+    pub(super) fn local_queries(&self) -> LocalQueries {
+        LocalQueries {
+            config: self.config.clone(),
+            host: self.host.clone(),
+            bridge: self.bridge.clone(),
+            capture_control: tokio::sync::Mutex::new(()),
+        }
+    }
+
     pub fn new(config: Value, host: Value, bridge: Arc<dyn Backend>) -> Result<Self> {
         let page = config_path(&config, "page")?;
         let state_dir = config_path(&config, "state_dir")?;
@@ -942,8 +958,16 @@ impl Manager {
         self.backend_call(json!({"method":"config"}), false, None)
             .await
     }
+}
 
-    pub async fn connection_logs(&self, body: &Value) -> Result<Value> {
+impl LocalQueries {
+    pub(super) async fn state(&self) -> Result<Value> {
+        Manager::new(self.config.clone(), self.host.clone(), self.bridge.clone())?
+            .state(false)
+            .await
+    }
+
+    pub(super) async fn connection_logs(&self, body: &Value) -> Result<Value> {
         let (epoch, after) = match (body.get("epoch"), body.get("after")) {
             (None, None) => (None, 0),
             (Some(epoch), Some(after)) => {
@@ -957,15 +981,16 @@ impl Manager {
             }
             _ => return Err(Problem::new("日志游标无效，请重新打开导航页。")),
         };
-        self.backend_call(
-            json!({"method":"connection_logs","epoch":epoch,"after":after}),
-            false,
-            None,
-        )
-        .await
+        self.bridge
+            .call(
+                json!({"method":"connection_logs","epoch":epoch,"after":after}),
+                false,
+                None,
+            )
+            .await
     }
 
-    pub async fn diagnostic_history(&self, body: &Value) -> Result<Value> {
+    pub(super) async fn diagnostic_history(&self, body: &Value) -> Result<Value> {
         let fields = diagnostic_fields(body, &["before"])?;
         let before = fields
             .get("before")
@@ -976,35 +1001,42 @@ impl Manager {
                     .ok_or_else(|| Problem::new("诊断历史游标无效。"))
             })
             .transpose()?;
-        self.backend_call(
-            json!({"method":"diagnostic_history","before":before}),
-            false,
-            None,
-        )
-        .await
+        self.bridge
+            .call(
+                json!({"method":"diagnostic_history","before":before}),
+                false,
+                None,
+            )
+            .await
     }
 
-    pub async fn start_diagnostics(&self, body: &Value) -> Result<Value> {
+    pub(super) async fn start_diagnostics(&self, body: &Value) -> Result<Value> {
         let fields = diagnostic_fields(body, &["seconds"])?;
         let seconds = fields
             .get("seconds")
             .and_then(Value::as_u64)
             .filter(|seconds| (1..=3600).contains(seconds))
             .ok_or_else(|| Problem::new("诊断时长必须是 1 到 3600 秒的整数。"))?;
-        self.backend_call(
-            json!({"method":"start_diagnostics","seconds":seconds}),
-            false,
-            None,
-        )
-        .await
-    }
-
-    pub async fn stop_diagnostics(&self, body: &Value) -> Result<Value> {
-        diagnostic_fields(body, &[])?;
-        self.backend_call(json!({"method":"stop_diagnostics"}), false, None)
+        let _control = self.capture_control.lock().await;
+        self.bridge
+            .call(
+                json!({"method":"start_diagnostics","seconds":seconds}),
+                false,
+                None,
+            )
             .await
     }
 
+    pub(super) async fn stop_diagnostics(&self, body: &Value) -> Result<Value> {
+        diagnostic_fields(body, &[])?;
+        let _control = self.capture_control.lock().await;
+        self.bridge
+            .call(json!({"method":"stop_diagnostics"}), false, None)
+            .await
+    }
+}
+
+impl Manager {
     async fn backend_call(
         &self,
         command: Value,
