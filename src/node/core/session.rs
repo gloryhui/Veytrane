@@ -4432,12 +4432,15 @@ async fn run_session<B>(
                         queued_lookups.retain(|entry| *entry != (peer, generation));
                         fresh_lookup_peers.remove(&peer);
                         events.recovery.lock().unwrap().reset_punch_recovery(peer);
-                        fail_peer_tunnels(
+                        fail_lookup_tunnels(
                             peer,
                             &detail,
+                            &waiting_tunnels,
                             &running_tunnels,
                             &mut forced_tunnel_errors,
-                        );
+                            &events,
+                        )
+                        .await;
                         emit_peer_state(&events, peer, generation, state).await;
                     }
                 }
@@ -5634,28 +5637,20 @@ async fn run_session<B>(
                     {
                         continue;
                     }
-                    let state = PeerLifecycle::Failed("目标离线或候选等待超时，请重试连接".into());
+                    let detail = "目标离线或候选等待超时，请重试连接";
+                    let state = PeerLifecycle::Failed(detail.into());
                     if peers.transition(peer, generation, state.clone()) {
                         fresh_lookup_peers.remove(&peer);
                         events.recovery.lock().unwrap().reset_punch_recovery(peer);
-                        for (id, rule) in &waiting_tunnels {
-                            if rule.peer_node_id == peer.to_hex() {
-                                let _ = events
-                                    .send(SessionEvent::TunnelState {
-                                        rule_id: id.clone(),
-                                        state: TunnelRuntimeState::Error(
-                                            "目标离线或候选等待超时，请重试连接".into(),
-                                        ),
-                                    })
-                                    .await;
-                            }
-                        }
-                        fail_peer_tunnels(
+                        fail_lookup_tunnels(
                             peer,
-                            "目标离线或候选等待超时，请重试连接",
+                            detail,
+                            &waiting_tunnels,
                             &running_tunnels,
                             &mut forced_tunnel_errors,
-                        );
+                            &events,
+                        )
+                        .await;
                         queued_lookups.retain(|entry| *entry != (peer, generation));
                         emit_peer_state(&events, peer, generation, state).await;
                     }
@@ -5948,6 +5943,27 @@ async fn emit_peer_tunnels_starting(
                 .send(SessionEvent::TunnelState {
                     rule_id: rule_id.clone(),
                     state: TunnelRuntimeState::Starting,
+                })
+                .await;
+        }
+    }
+}
+
+async fn fail_lookup_tunnels(
+    peer: NodeId,
+    detail: &str,
+    waiting: &HashMap<String, crate::node::core::config::TunnelRule>,
+    running: &HashMap<String, RunningTunnel>,
+    errors: &mut HashMap<String, String>,
+    events: &SessionEvents,
+) {
+    fail_peer_tunnels(peer, detail, running, errors);
+    for (rule_id, rule) in waiting {
+        if NodeId::from_hex(&rule.peer_node_id).ok() == Some(peer) {
+            let _ = events
+                .send(SessionEvent::TunnelState {
+                    rule_id: rule_id.clone(),
+                    state: TunnelRuntimeState::Error(detail.to_owned()),
                 })
                 .await;
         }

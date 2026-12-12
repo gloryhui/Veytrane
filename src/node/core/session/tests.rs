@@ -2665,21 +2665,42 @@ async fn rejected_lookup_does_not_cancel_another_pending_device() {
     let late = Identity::generate();
     let first = late.node_id();
     let second = Identity::generate().node_id();
-    let (client, mut events) = spawn(Identity::generate(), local_config(address)).unwrap();
+    let mut config = local_config(address);
+    let mut rule = crate::node::core::config::TunnelRule::new(
+        "rejected lookup",
+        second.to_hex(),
+        18082,
+        "127.0.0.1:8080".parse().unwrap(),
+    );
+    rule.auto_start = false;
+    config.tunnel_rules.push(rule.clone());
+    let (client, mut events) = spawn(Identity::generate(), config).unwrap();
     wait_signal_online(&mut events).await;
     client.connect_peer(first).unwrap();
-    client.connect_peer(second).unwrap();
+    client.start_tunnel_rule(rule.id.clone()).unwrap();
     time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let SessionEvent::PeerState {
-                peer,
-                state: PeerLifecycle::Failed(reason),
-                ..
-            } = events.recv().await.unwrap()
-            {
-                assert_eq!(peer, second);
-                assert!(reason.contains("挂起的查询过多"));
-                break;
+        let mut peer_failed = false;
+        let mut rule_failed = false;
+        while !peer_failed || !rule_failed {
+            match events.recv().await.unwrap() {
+                SessionEvent::PeerState {
+                    peer,
+                    state: PeerLifecycle::Failed(reason),
+                    ..
+                } => {
+                    assert_eq!(peer, second);
+                    assert!(reason.contains("挂起的查询过多"));
+                    peer_failed = true;
+                }
+                SessionEvent::TunnelState {
+                    rule_id,
+                    state: TunnelRuntimeState::Error(reason),
+                } => {
+                    assert_eq!(rule_id, rule.id);
+                    assert!(reason.contains("挂起的查询过多"));
+                    rule_failed = true;
+                }
+                _ => {}
             }
         }
     })
