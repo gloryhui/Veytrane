@@ -35,6 +35,9 @@ use tokio::sync::mpsc;
 use crate::error::{Error, Result};
 use crate::nat::punch::{PROBE_MAGIC, PunchToken};
 
+#[cfg(feature = "node-runtime")]
+mod udp_diagnostics;
+
 const PUNCH_PROBE_PADDING_LEN: usize = 16;
 const PUNCH_EVENT_CAPACITY: usize = 4;
 const MAX_PUNCH_SOURCES_PER_ROUTE: usize = 8;
@@ -507,6 +510,13 @@ pub fn endpoint_from_socket_with_punch_dispatcher(
     };
     let state = quinn::udp::UdpSocketState::new((&*io).into())
         .map_err(|err| Error::Transport(format!("初始化 QUIC UDP 状态失败: {err}")))?;
+    #[cfg(feature = "node-runtime")]
+    udp_diagnostics::record_socket(
+        io.local_addr().ok(),
+        state.max_gso_segments(),
+        state.gro_segments(),
+        state.may_fragment(),
+    );
     let adapter: Arc<dyn AsyncUdpSocket> = Arc::new(PunchAwareUdpSocket {
         io: Arc::clone(&io),
         state,
@@ -604,10 +614,21 @@ impl AsyncUdpSocket for PunchAwareUdpSocket {
         let result = self.io.try_io(Interest::WRITABLE, || {
             self.state.try_send((&*self.io).into(), transmit)
         });
-        if let Err(error) = &result
-            && Self::send_error_is_packet_loss(error)
-        {
-            return Ok(());
+        if let Err(error) = &result {
+            let handled_as_packet_loss = Self::send_error_is_packet_loss(error);
+            #[cfg(feature = "node-runtime")]
+            if error.kind() != io::ErrorKind::WouldBlock {
+                udp_diagnostics::record_error(
+                    "send",
+                    self.io.local_addr().ok(),
+                    Some(transmit),
+                    error,
+                    handled_as_packet_loss,
+                );
+            }
+            if handled_as_packet_loss {
+                return Ok(());
+            }
         }
         result
     }
@@ -619,18 +640,50 @@ impl AsyncUdpSocket for PunchAwareUdpSocket {
         metadata: &mut [quinn::udp::RecvMeta],
     ) -> Poll<io::Result<usize>> {
         for _ in 0..32 {
-            ready!(self.io.poll_recv_ready(cx))?;
+            if let Err(error) = ready!(self.io.poll_recv_ready(cx)) {
+                #[cfg(feature = "node-runtime")]
+                if error.kind() != io::ErrorKind::WouldBlock {
+                    udp_diagnostics::record_error(
+                        "recv_ready",
+                        self.io.local_addr().ok(),
+                        None,
+                        &error,
+                        false,
+                    );
+                }
+                return Poll::Ready(Err(error));
+            }
             let received = match self.io.try_io(Interest::READABLE, || {
                 self.state.recv((&*self.io).into(), buffers, metadata)
             }) {
                 Ok(received) => received,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-                Err(error) => return Poll::Ready(Err(error)),
+                Err(error) => {
+                    #[cfg(feature = "node-runtime")]
+                    udp_diagnostics::record_error(
+                        "recv",
+                        self.io.local_addr().ok(),
+                        None,
+                        &error,
+                        false,
+                    );
+                    return Poll::Ready(Err(error));
+                }
             };
             match self.filter_probes(buffers, metadata, received) {
                 Ok(0) => continue,
                 Ok(remaining) => return Poll::Ready(Ok(remaining)),
-                Err(error) => return Poll::Ready(Err(error)),
+                Err(error) => {
+                    #[cfg(feature = "node-runtime")]
+                    udp_diagnostics::record_error(
+                        "recv_metadata",
+                        self.io.local_addr().ok(),
+                        None,
+                        &error,
+                        false,
+                    );
+                    return Poll::Ready(Err(error));
+                }
             }
         }
         cx.waker().wake_by_ref();
@@ -661,7 +714,20 @@ struct PunchUdpPoller {
 
 impl UdpPoller for PunchUdpPoller {
     fn poll_writable(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.io.poll_send_ready(cx)
+        let result = self.io.poll_send_ready(cx);
+        #[cfg(feature = "node-runtime")]
+        if let Poll::Ready(Err(error)) = &result
+            && error.kind() != io::ErrorKind::WouldBlock
+        {
+            udp_diagnostics::record_error(
+                "send_ready",
+                self.io.local_addr().ok(),
+                None,
+                error,
+                false,
+            );
+        }
+        result
     }
 }
 
