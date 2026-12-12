@@ -216,6 +216,30 @@ python3 scripts/update-service-navigation.py --ssh-host ubuntu
 
 配置、私有页和状态位于标准导航目录。每次同步都通过临时文件原子替换；准备失败时不会以不带原凭据的页面覆盖已有私有页。
 
+## 网络排障
+
+使用配套版本的 Agent 和导航页，打开本机 `http://127.0.0.1:3001/`，进入「活动与诊断 → 诊断日志」。已有私有页可按「单次同步」更新。每个进程只记录自己的连接，Live 和 Sub2API 的记录在各自的数据目录中。
+
+1. 先看「历史」。选择设备和故障时间，勾选「仅异常」定位失败行。记下连接编号，取消「仅异常」后按完整编号查询，查看失败前后的事件。页面时间为 UTC+8。监听、信令或网络初始化可能尚未分配连接编号，排查这类故障时清空编号并选择全部设备。
+2. 「导出 JSON」只导出当前筛选结果。历史保留阶段、结果、耗时、系统错误码和数值指标，用摘要替代设备、映射和连接标识。编号用于关联同一本机的记录。两端对照时用时间、方向和阶段匹配。
+3. 需要复现时，在操作前点「开始采集」，复现后点「停止」。默认 90 秒，可选 5、15 或 60 分钟。界面显示数据目录下的 `diagnostics/capture-*.jsonl` 文件名。关闭页面只停止前台查询，采集会持续到手动停止或达到上限。
+4. **实时日志和详细采集可能含 IP、端口与完整设备 ID。** 对外排障优先分享历史导出，详细文件留在本机并先检查敏感字段。遇到写入失败或丢弃提示时，检查目录权限、可用空间和采集范围，缺失的记录无法补录。
+
+| 看到的记录 | 下一步检查 |
+|---|---|
+| `udp_bind`、`stun_dns`、`stun_probe`、`candidates` | 对照 IPv4、IPv6 的绑定、解析、映射及候选数量。无信令地址直连可跳过 STUN。 |
+| `signal_dns`、`signal_tcp`、`signal_tls`、`register`、`heartbeat` | 按顺序检查解析、连接、握手、登记和心跳写入。心跳写入成功只说明本端写入成功。 |
+| `lookup`、`punch`、`dial`、`accept`、`relay` | 区分等待对端、打洞超时、接入失败和中继选择。用 `transport` 结果或详细文件的 `session_winner.path_kind` 核对最终路径。 |
+| `identity`、`hello_*`、`ready_*`、`authorization` | 核对身份、协商收发和授权结果。详细文件的 `session_quic_negotiation` 提供流偏移、FIN 和关闭信息。 |
+| `listener`、`forward_wait`、`forward_open`、`forward_bridge` | 依次排查本机端口、等待认证、服务发布与授权、目标连接及转发中断。已认证后出现 `forward_open` 失败时先核对目标服务。 |
+| `port_rotation`、`republish`、`recovery` | 对照旧连接关闭和新连接建立的先后顺序。详细模式约每 5 秒记录活动连接的 `session_quic_quality`，可查看 RTT、MTU、丢包与拥塞窗口。 |
+
+Agent、Live 两端和 Sub2API 两端默认在各自的 `diagnostics/history-*.json` 保存脱敏历史。每段最多 256 条，达到条数或跨 UTC 日时轮换，最多 8 段，共 2048 条。详细采集独立保存，每份最多 1 MiB、4096 条或 3600 秒，先到即停。管理台已有 8 份 `capture-*.jsonl` 时拒绝新建，需先将旧文件移至安全位置。
+
+`p2p-agent`、`live-gateway`、`live-viewer`、`p2p-sub2api-gateway` 启动时可加 `--diagnostic-log <新文件的绝对路径> --diagnostic-seconds 90`。父目录须已存在，路径中不能含符号链接或重解析点。固定版 `sub2api-client` 通过 `VEYTRANE_DIAGNOSTIC_LOG` 和 `VEYTRANE_DIAGNOSTIC_SECONDS` 环境变量采集，仍然无命令行参数。为排查启动阶段的问题，应在启动前配置采集。
+
+Live 两端默认 `--ip-family dual-stack`，可指定 `ipv4-only` 或 `ipv6-only` 排查单栈问题。观看端和 Sub2API 专用客户端收到信令确认目标尚未上线后，会保留本次配对请求，目标上线后继续连接。普通手动查询保留 15 秒超时。
+
 ## 验证
 
 Rust 导航回归与原有 Agent 进程回归：
@@ -224,11 +248,13 @@ Rust 导航回归与原有 Agent 进程回归：
 cargo test --locked -p veytrane-web-management
 cargo test --test node_agent_process \
   agent_process_config_transaction_idempotency_restart_and_ownership
+cargo test --locked --features node --test node_agent_process \
+  direct_diagnostics_link_authorized_quic_to_a_failed_tcp_open
 cargo build --release --bin p2p-agent --bin p2p-node
 python3 scripts/navigation-native-smoke.py --bin-dir target/release
 ```
 
-原生 smoke 使用独立临时身份、节点目录和随机回环端口启动真实 Rust Agent，验证同进程页面/API、单条转发幂等、预览保存，以及核心重建时 HTTP 保持可用、身份和保存配置不变。它不使用已安装 Agent、不连接真实 peer 或 SSH。Python 在这里仅作为测试驱动，运行中的网页服务始终是 Rust。
+原生 smoke 使用独立临时身份、节点目录和随机回环端口启动真实 Rust Agent，验证同进程页面/API、单条转发幂等、私有采集和脱敏历史、预览保存，以及核心重建时 HTTP 保持可用、身份和保存配置不变。它不使用已安装 Agent、不连接真实 peer 或 SSH。Python 在这里仅作为测试驱动，运行中的网页服务始终是 Rust。
 
 离线回归：
 
