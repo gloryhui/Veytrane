@@ -27,6 +27,7 @@ use crate::net::{
 };
 #[cfg(feature = "node-runtime")]
 use crate::transport::diagnostic as udp_diag;
+use crate::transport::diagnostic::history::{self, Cause, Metrics, Outcome, Stage, note};
 #[cfg(all(test, feature = "node"))]
 use crate::transport::handshake::handshake_initiator;
 use crate::transport::handshake::handshake_responder;
@@ -56,6 +57,7 @@ use veytrane_files::command_jobs::{FileCommandJobs, PrepareError, SessionFileCom
 use veytrane_files::transfer::{FileCommand, FileCommandResult};
 
 pub(crate) mod business;
+pub(super) mod diagnostics;
 mod direct;
 #[cfg(test)]
 mod direct_tests;
@@ -488,6 +490,7 @@ impl SessionEvents {
                 Ok(permit) => {
                     let event = event.take().expect("event is sent only once");
                     self.recovery.lock().unwrap().event(&event);
+                    diagnostics::observe(&event);
                     self.control.observe(&event, capabilities);
                     permit.send(event);
                     true
@@ -1573,6 +1576,7 @@ async fn run_session<B>(
 ) where
     B: BusinessHandler,
 {
+    history::begin_session();
     #[cfg(feature = "node-speed")]
     let speed_service = services.speed;
     #[cfg(feature = "agent-files")]
@@ -1810,6 +1814,7 @@ async fn run_session<B>(
     let mut punch_timeouts: HashMap<NodeId, time::Instant> = HashMap::new();
     let mut session_shutdown = false;
     let mut maintenance = time::interval(Duration::from_secs(1));
+    let mut next_quality_sample = None;
     #[cfg(all(test, feature = "node"))]
     let mut test_network_losses = HashSet::new();
 
@@ -1943,6 +1948,18 @@ async fn run_session<B>(
             continue;
         }
         if matches!(wake, Wake::Maintenance) {
+            if !udp_diag::enabled() {
+                next_quality_sample = None;
+            } else if next_quality_sample.is_none_or(|next| time::Instant::now() >= next) {
+                for (peer, (generation, connection)) in &connections {
+                    let route = connection_routes
+                        .get(peer)
+                        .copied()
+                        .unwrap_or(current_network_id);
+                    diagnostics::sample(*peer, *generation, route, connection, "active");
+                }
+                next_quality_sample = Some(time::Instant::now() + Duration::from_secs(5));
+            }
             for (peer, (generation, connection)) in &connections {
                 if connection.close_reason().is_none() {
                     events
@@ -3952,6 +3969,13 @@ async fn run_session<B>(
             }
             Wake::Signal(Ok(message)) => match message {
                 SignalMessage::Pong => {
+                    note(
+                        None,
+                        Some(signal_generation),
+                        Stage::Heartbeat,
+                        Outcome::Ready,
+                        Metrics::default(),
+                    );
                     let _ = events
                         .send(SessionEvent::Diagnostic("信令心跳已确认".into()))
                         .await;
@@ -4565,11 +4589,24 @@ async fn run_session<B>(
                 let can_probe = !signal_server.trim().is_empty()
                     && !relay
                     && !connection_network.local_candidates.is_empty();
+                diagnostics::quality(
+                    peer,
+                    generation,
+                    network_id,
+                    &connection,
+                    if relay {
+                        Outcome::Relay
+                    } else {
+                        Outcome::Direct
+                    },
+                );
                 udp_diag::session_winner(
                     peer,
                     generation,
                     network_id,
-                    if network_id == current_network_id {
+                    if route.is_none() && attempted_route.is_none() {
+                        "address"
+                    } else if network_id == current_network_id {
                         "primary"
                     } else {
                         "recovery"
@@ -4708,6 +4745,17 @@ async fn run_session<B>(
                 fast_recoveries.remove(&peer);
                 if let Some(start) = recovery_timings.remove(&peer) {
                     let elapsed_ms = start.elapsed().as_millis();
+                    note(
+                        Some(peer),
+                        Some(generation),
+                        Stage::Recovery,
+                        Outcome::Ready,
+                        Metrics {
+                            route: Some(network_id),
+                            elapsed_ms: Some(elapsed_ms as u64),
+                            ..Default::default()
+                        },
+                    );
                     warn!(peer = %peer.short(), generation, elapsed_ms, "对端路径恢复并完成认证");
                     let _ = events
                         .send(SessionEvent::Diagnostic(format!(
@@ -4716,6 +4764,8 @@ async fn run_session<B>(
                         )))
                         .await;
                 }
+                let transport_link =
+                    history::track_transport(peer, connection.stable_id(), generation);
                 connections.insert(peer, (generation, connection.clone()));
                 connection_routes.insert(peer, network_id);
                 peer_capabilities.insert(peer, capabilities);
@@ -4874,6 +4924,7 @@ async fn run_session<B>(
                 #[cfg(test)]
                 let peer_closed_gate = config.test_peer_closed_gate.clone();
                 peer_tasks.spawn(async move {
+                    let _transport_link = transport_link;
                     let mut suspected_at = None;
                     let mut preparing = JoinSet::new();
                     let prepare = |tasks: &mut JoinSet<Result<DesktopNetwork>>| {
@@ -5051,6 +5102,28 @@ async fn run_session<B>(
                     let closed_network = connection_routes
                         .remove(&peer)
                         .unwrap_or(current_network_id);
+                    if let Some((_, connection)) = connections.get(&peer) {
+                        diagnostics::quality(
+                            peer,
+                            generation,
+                            closed_network,
+                            connection,
+                            Outcome::Closed,
+                        );
+                    }
+                    if network_interruption {
+                        note(
+                            Some(peer),
+                            Some(generation),
+                            Stage::Recovery,
+                            Outcome::Start,
+                            Metrics {
+                                route: Some(closed_network),
+                                cause: Some(Cause::ConnectionLost),
+                                ..Default::default()
+                            },
+                        );
+                    }
                     #[cfg(feature = "agent-files")]
                     if network_interruption && let Some(service) = &files {
                         service.network_lost(peer);
@@ -5964,11 +6037,15 @@ fn start_signal_connect(
     let candidates = candidates.to_vec();
     *task = Some(tasks.spawn(async move {
         let candidate_count = candidates.len();
-        let result = SignalingClient::connect_desktop_with_tls(
+        let observer = veytrane_transport::signal_client::SignalClientObserver::new(move |event| {
+            diagnostics::signal(generation, event);
+        });
+        let result = SignalingClient::connect_desktop_with_tls_and_observer(
             &signal_server,
             &identity,
             candidates,
             signal_tls.as_ref(),
+            Some(observer),
         )
         .await
         .map(Box::new);
@@ -6396,6 +6473,12 @@ async fn finish_peer_transport(
     route: Option<NetworkRoute>,
 ) -> std::result::Result<(), String> {
     let connection = guard.connection();
+    let initiator = should_initiate_quic(local_node, peer);
+    let attempt = diagnostics::Attempt::new(peer, generation, route);
+    let capture = |event| attempt.trace(connection, initiator, event);
+    let trace = udp_diag::enabled()
+        .then_some(&capture as &(dyn Fn(veytrane_node::wire::NegotiationTrace) + Sync));
+    attempt.event(Stage::Identity, Outcome::Ready, None);
 
     let _ = inputs
         .send(SessionInput::PeerProgress {
@@ -6404,13 +6487,35 @@ async fn finish_peer_transport(
             state: PeerLifecycle::Negotiating,
         })
         .await;
-    let capabilities = crate::node::core::wire::negotiate(
+    attempt.event(Stage::Negotiation, Outcome::Start, None);
+    let capabilities = veytrane_node::wire::negotiate_with_trace(
         connection,
-        should_initiate_quic(local_node, peer),
+        initiator,
         options.capabilities,
+        crate::node::core::wire::NEGOTIATION_TIMEOUT,
+        |phase| attempt.progress(phase),
+        trace,
     )
     .await
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| {
+        let reason = error.to_string();
+        let timeout = reason.contains("协议协商超时");
+        attempt.event(
+            Stage::Negotiation,
+            if timeout {
+                Outcome::Timeout
+            } else {
+                Outcome::Failed
+            },
+            Some(if timeout {
+                Cause::NegotiationTimeout
+            } else {
+                Cause::ProtocolRejected
+            }),
+        );
+        reason
+    })?;
+    attempt.event(Stage::Negotiation, Outcome::Ready, None);
 
     let _ = inputs
         .send(SessionInput::PeerProgress {
@@ -6419,11 +6524,14 @@ async fn finish_peer_transport(
             state: PeerLifecycle::RemoteAuthPending,
         })
         .await;
+    let authorization_attempt = diagnostics::Attempt::new(peer, generation, route);
+    authorization_attempt.event(Stage::Authorization, Outcome::Start, None);
+    let configured = verifier.is_some();
     let authorization = match verifier {
         Some(verifier) => {
             auth.authorize_session(
                 connection,
-                should_initiate_quic(local_node, peer),
+                initiator,
                 local_node,
                 peer,
                 verifier,
@@ -6435,9 +6543,30 @@ async fn finish_peer_transport(
         None => Err(Error::Protocol("本机远程访问密码尚未初始化".into())),
     };
     let authorization = match authorization {
-        Ok(authorization) => authorization,
+        Ok(authorization) => {
+            authorization_attempt.event(Stage::Authorization, Outcome::Ready, None);
+            authorization
+        }
         Err(error) => {
-            connection.close(3u32.into(), b"remote authorization failed");
+            authorization_attempt.event(
+                Stage::Authorization,
+                if configured {
+                    Outcome::Rejected
+                } else {
+                    Outcome::Unavailable
+                },
+                Some(if configured {
+                    Cause::AuthorizationFailed
+                } else {
+                    Cause::AuthorizationUnconfigured
+                }),
+            );
+            veytrane_node::wire::NegotiationTrace::close(
+                connection,
+                trace,
+                "authorization_failed",
+                b"remote authorization failed",
+            );
             return Err(error.to_string());
         }
     };

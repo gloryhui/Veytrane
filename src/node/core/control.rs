@@ -295,13 +295,9 @@ impl ControlState {
                         P::RemoteAuthPending => (Level::Info, "等待双向授权"),
                         P::Connected(_) => (Level::Info, "已连接"),
                         P::Disconnected => (Level::Warn, "节点已断开"),
-                        P::Failed(reason) if reason.contains("all incoming paths timed out") => {
-                            (Level::Error, "入站传输路径全部超时")
+                        P::Failed(reason) => {
+                            (Level::Error, super::session::diagnostics::failure(reason).3)
                         }
-                        P::Failed(reason) if reason.contains("打洞超时") => {
-                            (Level::Error, "UDP 打洞超时")
-                        }
-                        P::Failed(_) => (Level::Error, "节点连接失败"),
                     };
                     record(
                         Some(node_id),

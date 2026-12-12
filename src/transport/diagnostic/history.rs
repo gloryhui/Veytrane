@@ -1,10 +1,11 @@
 use super::{NodeId, timestamp_ms, validate_directory_chain};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
     sync::{
-        Mutex,
+        LazyLock, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
@@ -22,6 +23,8 @@ static WRITER: Mutex<Option<SyncSender<Entry>>> = Mutex::new(None);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicBool = AtomicBool::new(false);
 static SESSION: AtomicU64 = AtomicU64::new(0);
+static TRANSPORTS: LazyLock<Mutex<HashMap<(NodeId, usize), u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -57,7 +60,30 @@ pub(crate) enum Stage {
     Republish,
     Recovery,
     Tunnel,
+    Listener,
+    ForwardWait,
+    ForwardOpen,
+    ForwardBridge,
     Overflow,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Cause {
+    LookupTimeout,
+    PunchTimeout,
+    IncomingTimeout,
+    IdentityFailed,
+    ProtocolRejected,
+    NegotiationTimeout,
+    AuthorizationFailed,
+    AuthorizationUnconfigured,
+    ConnectionLost,
+    LocalClose,
+    PeerClose,
+    TransportError,
+    IdleTimeout,
+    NoPath,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq)]
@@ -82,6 +108,18 @@ pub(crate) enum Outcome {
 #[derive(Default, Clone, Copy, Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Metrics {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cause: Option<Cause>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay_configured: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inbound: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outbound: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -121,8 +159,33 @@ pub(crate) fn begin_session() {
     SESSION.store(rand::random(), Ordering::Relaxed);
 }
 
+pub(crate) struct TransportLink(NodeId, usize);
+
+pub(crate) fn track_transport(peer: NodeId, id: usize, generation: u64) -> TransportLink {
+    if let Ok(mut transports) = TRANSPORTS.lock() {
+        transports.insert((peer, id), generation);
+    }
+    TransportLink(peer, id)
+}
+
+impl Drop for TransportLink {
+    fn drop(&mut self) {
+        if let Ok(mut transports) = TRANSPORTS.lock() {
+            transports.remove(&(self.0, self.1));
+        }
+    }
+}
+
+pub(crate) fn transport_generation(peer: NodeId, id: usize) -> Option<u64> {
+    TRANSPORTS.lock().ok()?.get(&(peer, id)).copied()
+}
+
 pub(crate) fn peer_key(peer: NodeId) -> u64 {
     fingerprint(peer.as_bytes())
+}
+
+pub(crate) fn rule_key(rule: &str) -> u64 {
+    fingerprint(rule.as_bytes())
 }
 
 fn fingerprint(bytes: &[u8]) -> u64 {
@@ -167,6 +230,21 @@ pub(crate) fn note(
     outcome: Outcome,
     metrics: Metrics,
 ) {
+    if super::enabled() {
+        super::write_record(
+            serde_json::json!({
+                "ts_unix_ms": timestamp_ms(),
+                "event": "network_stage",
+                "peer": peer.map(|id| id.to_hex()),
+                "generation": generation,
+                "connection_id": peer.zip(generation).map(|(peer, generation)| connection_id(peer, generation)),
+                "stage": stage,
+                "outcome": outcome,
+                "metrics": metrics
+            })
+            .to_string(),
+        );
+    }
     if let Ok(slot) = WRITER.lock()
         && let Some(sender) = slot.as_ref()
         && sender
@@ -397,6 +475,20 @@ pub(crate) fn page(root: &Path, before: Option<u64>) -> io::Result<serde_json::V
 mod tests {
     use super::*;
     use crate::identity::Identity;
+
+    #[test]
+    fn forwarding_uses_the_actual_transport_during_reconnect() {
+        let peer = Identity::generate().node_id();
+        let previous = track_transport(peer, 101, 1);
+        let current = track_transport(peer, 102, 2);
+        assert_eq!(transport_generation(peer, 101), Some(1));
+        assert_eq!(transport_generation(peer, 102), Some(2));
+        drop(previous);
+        assert_eq!(transport_generation(peer, 101), None);
+        assert_eq!(transport_generation(peer, 102), Some(2));
+        drop(current);
+        assert_eq!(transport_generation(peer, 102), None);
+    }
 
     #[test]
     fn history_is_private_rotates_by_date_and_count_and_resumes_after_restart() {
