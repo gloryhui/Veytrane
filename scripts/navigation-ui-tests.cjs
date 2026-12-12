@@ -62,7 +62,7 @@ const dom=new JSDOM(html,{url:'http://127.0.0.1:3001/',runScripts:'dangerously',
   }
   if(url==='/api/navigation/diagnostic_history'){
    const body=JSON.parse(options.body);historyCalls.push(body);
-   return {ok:true,status:200,json:async()=>({result:{entries:body.before?historyPageTwo:historyPageOne,more:!body.before,...(body.before?{}:{capture:{...captureFixture},history:{failed:false,dropped:0}})}})};
+   return {ok:true,status:200,json:async()=>({result:{entries:body.before?historyPageTwo:historyPageOne,more:!body.before,skippedSegments:1,...(body.before?{}:{capture:{...captureFixture},history:{failed:false,dropped:0}})}})};
   }
   if(url==='/api/navigation/start_diagnostics'){
    const body=JSON.parse(options.body);captureCalls.push(['start',body]);
@@ -543,6 +543,7 @@ async function hostScenario({name,host,hostSource,bootstrapHost=null,assertEdita
    assert.doesNotMatch(ui('diagnostic-capture-status').textContent,/历史丢弃/);
    assert.equal(ui('history-rows').querySelectorAll('tr').length,9);
    assert.match(ui('diagnostic-history-status').textContent,/已加载 9 条/);
+   assert.match(ui('diagnostic-history-status').textContent,/历史不完整，已跳过 1 个损坏分段/);
    assert.match(ui('history-rows').textContent,/Ubuntu/);
    assert.match(ui('history-rows').textContent,/远端目标不可达/);
    assert.match(ui('history-rows').textContent,/IPv6 · 耗时 37 ms/);

@@ -1818,12 +1818,13 @@ async function loadDiagnosticHistory(){
  const controller=new AbortController(),sequence=++historySequence,captureAtRequest=captureSequence;
  historyLoading=true;historyError='';historyRequest=controller;renderHistory();
  try{
-  let before=null,more=false;
+  let before=null,more=false,skipped=0;
   const loaded=[],seen=new Set();
   for(let pageIndex=0;pageIndex<historyPageLimit;pageIndex++){
    const page=await request('diagnostic_history',before===null?{}:{before},false,{signal:controller.signal,timeout:15000});
    if(controller.signal.aborted||sequence!==historySequence)return;
    if(pageIndex===0&&captureAtRequest===captureSequence)applyDiagnosticState(page);
+   skipped=Math.max(skipped,safeInt(page.skippedSegments)??0);
    const incoming=Array.isArray(page.entries)?page.entries.map(sanitizeHistoryEntry).filter(Boolean):[];
    for(const entry of incoming)if(!seen.has(entry.id)){seen.add(entry.id);loaded.push(entry)}
    more=page.more===true;
@@ -1833,6 +1834,7 @@ async function loadDiagnosticHistory(){
    before=oldest;
   }
   historyEntries=loaded.sort((left,right)=>right.id-left.id);
+  if(skipped)historyError='历史不完整，已跳过 '+skipped+' 个损坏分段';
   historyMore=more;
  }catch(error){
   if(!controller.signal.aborted&&sequence===historySequence)historyError='历史读取失败：'+error.message;

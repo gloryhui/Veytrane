@@ -293,14 +293,19 @@ fn slot_path(directory: &Path, index: usize) -> PathBuf {
     directory.join(format!("history-{index}.json"))
 }
 
-fn read_segment(path: &Path) -> io::Result<Segment> {
+fn read_segment(path: &Path) -> io::Result<Option<Segment>> {
     match fs::symlink_metadata(path) {
-        Ok(metadata)
-            if crate::storage::atomic::regular_file(&metadata) && metadata.len() <= MAX_FILE => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Segment::empty()),
+        Ok(metadata) if crate::storage::atomic::regular_file(&metadata) => {
+            if metadata.len() > MAX_FILE {
+                return Ok(None);
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Some(Segment::empty())),
         _ => return Err(io::Error::other("诊断历史文件不可用")),
     }
-    let segment: Segment = serde_json::from_slice(&fs::read(path)?)?;
+    let Ok(segment) = serde_json::from_slice::<Segment>(&fs::read(path)?) else {
+        return Ok(None);
+    };
     if segment.schema != SCHEMA
         || segment.entries.len() > ROWS
         || segment
@@ -312,9 +317,9 @@ fn read_segment(path: &Path) -> io::Result<Segment> {
             .windows(2)
             .all(|pair| pair[0].id < pair[1].id)
     {
-        return Err(io::Error::other("诊断历史格式无效"));
+        return Ok(None);
     }
-    Ok(segment)
+    Ok(Some(segment))
 }
 
 struct Store {
@@ -322,6 +327,7 @@ struct Store {
     segment: Segment,
     slot: usize,
     next_id: u64,
+    skipped: [bool; SLOTS],
 }
 
 pub(super) fn directory(root: &Path) -> io::Result<PathBuf> {
@@ -340,22 +346,37 @@ impl Store {
             segment: Segment::empty(),
             slot: 0,
             next_id: 1,
+            skipped: [false; SLOTS],
         };
         for index in 0..SLOTS {
-            let segment = read_segment(&slot_path(&store.directory, index))?;
+            let Some(segment) = read_segment(&slot_path(&store.directory, index))? else {
+                store.skipped[index] = true;
+                tracing::warn!(index, "跳过损坏的网络诊断历史分段");
+                continue;
+            };
             if segment.last_id() >= store.next_id {
                 store.next_id = segment.last_id() + 1;
                 store.slot = index;
                 store.segment = segment;
             }
         }
+        if store.skipped[store.slot] {
+            store.slot = store.next_slot()?;
+        }
         Ok(store)
+    }
+
+    fn next_slot(&self) -> io::Result<usize> {
+        (1..=SLOTS)
+            .map(|offset| (self.slot + offset) % SLOTS)
+            .find(|index| !self.skipped[*index])
+            .ok_or_else(|| io::Error::other("没有可写的诊断历史分段"))
     }
 
     fn push(&mut self, mut entry: Entry) -> io::Result<()> {
         if self.segment.rotate(&entry) {
             self.flush()?;
-            self.slot = (self.slot + 1) % SLOTS;
+            self.slot = self.next_slot()?;
             self.segment = Segment::empty();
         }
         entry.id = self.next_id;
@@ -364,9 +385,16 @@ impl Store {
         Ok(())
     }
 
-    fn flush(&self) -> io::Result<()> {
-        let path = slot_path(&self.directory, self.slot);
+    fn flush(&mut self) -> io::Result<()> {
         validate_directory_chain(&self.directory)?;
+        let path = loop {
+            let path = slot_path(&self.directory, self.slot);
+            if read_segment(&path)?.is_some() {
+                break path;
+            }
+            self.skipped[self.slot] = true;
+            self.slot = self.next_slot()?;
+        };
         let bytes = serde_json::to_vec(&self.segment)?;
         if bytes.len() as u64 > MAX_FILE {
             return Err(io::Error::other("诊断历史超过单文件上限"));
@@ -463,9 +491,14 @@ pub(crate) fn page(root: &Path, before: Option<u64>) -> io::Result<serde_json::V
     let directory = root.canonicalize()?.join("diagnostics");
     validate_directory_chain(&directory)?;
     let mut entries = Vec::new();
+    let mut skipped = 0;
     for index in 0..SLOTS {
+        let Some(segment) = read_segment(&slot_path(&directory, index))? else {
+            skipped += 1;
+            continue;
+        };
         entries.extend(
-            read_segment(&slot_path(&directory, index))?
+            segment
                 .entries
                 .into_iter()
                 .filter(|entry| entry.id < before.unwrap_or(MAX_ID)),
@@ -474,7 +507,7 @@ pub(crate) fn page(root: &Path, before: Option<u64>) -> io::Result<serde_json::V
     entries.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.id));
     let more = entries.len() > ROWS;
     entries.truncate(ROWS);
-    Ok(serde_json::json!({"entries":entries, "more":more}))
+    Ok(serde_json::json!({"entries":entries, "more":more, "skippedSegments":skipped}))
 }
 
 #[cfg(test)]
@@ -494,6 +527,43 @@ mod tests {
         assert_eq!(transport_generation(peer, 102), Some(2));
         drop(current);
         assert_eq!(transport_generation(peer, 102), None);
+    }
+
+    #[test]
+    fn damaged_segments_survive_restart_and_rotation_without_hiding_healthy_entries() {
+        let scope = super::super::tests::TestScope::new("history-damaged");
+        let root = scope.path("node");
+        crate::storage::permissions::ensure_directory(&root).unwrap();
+        let directory = directory(&root).unwrap();
+        let broken = slot_path(&directory, 0);
+        fs::write(&broken, b"{").unwrap();
+        let mut store = Store::open(&root).unwrap();
+        for day in 1..=SLOTS as u64 + 1 {
+            let mut entry = Entry::new(
+                None,
+                None,
+                Stage::Signal,
+                Outcome::Ready,
+                Metrics::default(),
+            );
+            entry.timestamp_ms = day * DAY_MS;
+            store.push(entry).unwrap();
+        }
+        store.flush().unwrap();
+        assert_eq!(fs::read(&broken).unwrap(), b"{");
+        let page = page(&root, None).unwrap();
+        assert_eq!(page["skippedSegments"], 1);
+        assert_eq!(page["entries"].as_array().unwrap().len(), SLOTS - 1);
+        let mut restarted = Store::open(&root).unwrap();
+        assert_eq!(restarted.next_id, SLOTS as u64 + 2);
+        let newly_broken = slot_path(&directory, restarted.slot);
+        fs::write(&newly_broken, b"truncated").unwrap();
+        restarted.flush().unwrap();
+        assert_eq!(fs::read(newly_broken).unwrap(), b"truncated");
+        for index in 1..SLOTS {
+            fs::write(slot_path(&directory, index), b"{").unwrap();
+        }
+        assert!(Store::open(&root).is_err());
     }
 
     #[test]
