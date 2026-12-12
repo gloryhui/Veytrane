@@ -446,6 +446,15 @@ async function hostScenario({name,host,hostSource,bootstrapHost=null,assertEdita
   await check('diagnostic repeats are consolidated',()=>{assert.equal(ui('manage-diagnostics').textContent,'信令心跳已确认（32 次）')});
   await check('activity tabs expose only the selected view',()=>{ui('activity-diagnostics-tab').click();assert.equal(ui('activity-history-panel').hidden,true);assert.equal(ui('activity-diagnostics-panel').hidden,false);assert.equal(ui('activity-diagnostics-tab').getAttribute('aria-selected'),'true');ui('activity-history-tab').click()});
   await check('reconnect controls stay beside their own node',()=>{assert.equal(document.querySelectorAll('.node-signal [data-reconnect]').length,peers.length);for(const b of document.querySelectorAll('[data-reconnect]'))assert.ok(b.closest('.node-signal').querySelector('.node-info strong'))});
+  await check('device phases display the complete connection progression',async()=>{
+   const phases=[['pending','等待信令匹配'],['punching','打洞中'],['authenticating','建立连接中'],['negotiating','协商中'],['authorization_pending','认证中'],['connected','已连接'],['failed','连接失败'],['disconnected','未连接']];
+   activeNodes=[...normalNodes,...phases.map(([phase],i)=>({id:(i+1).toString(16).padStart(32,'0'),label:'Phase '+phase,phase,rttMs:null,mappings:0}))];
+   try{
+    ui('manage-refresh').click();await flush();
+    const rows=[...ui('manage-nodes').querySelectorAll('.node-signal')].filter(row=>row.querySelector('strong').textContent.startsWith('Phase '));
+    assert.deepEqual(rows.map(row=>[row.querySelector('strong').textContent,row.querySelector('.node-state').textContent]),phases.map(([phase,text])=>['Phase '+phase,text]));
+   }finally{activeNodes=normalNodes;ui('manage-refresh').click();await flush()}
+  });
   await check('restart confirmation is secondary and cancel sends no request',()=>{ui('management-tools').open=true;ui('manage-restart').click();assert.equal(ui('management-tools').open,false);assert.equal(ui('manage-confirmation').hidden,false);assert.ok(ui('navigation-management').contains(ui('manage-confirmation')));assert.match(ui('manage-confirm-text').textContent,/全部/);ui('manage-confirm-cancel').click();assert.equal(ui('manage-confirmation').hidden,true)});
   await check('configuration draft survives a status refresh',async()=>{ui('manage-add').click();await flush();assert.equal(ui('mapping-editor').hidden,false);ui('mapping-name').value='Unsaved draft';ui('manage-refresh').click();await flush();assert.equal(ui('mapping-name').value,'Unsaved draft');assert.equal(ui('mapping-editor').hidden,false);ui('editor-close').click();assert.equal(ui('mapping-editor').hidden,true)});
   await check('existing service target is read-only until explicitly edited',async()=>{ui('manage-add').click();await flush();assert.equal(ui('mapping-target').readOnly,true);assert.equal(ui('mapping-name').value,'Preview service');ui('mapping-edit-target').click();assert.equal(ui('mapping-target').readOnly,false);ui('editor-close').click()});

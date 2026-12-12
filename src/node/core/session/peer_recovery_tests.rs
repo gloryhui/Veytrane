@@ -734,6 +734,10 @@ async fn newer_offer_sends_punch_before_the_previous_round_times_out() {
             })
             .await
             .expect("the local session must send this token without waiting for the old deadline");
+            assert_eq!(
+                handle.snapshot().unwrap().peers[&peer.node_id().to_hex()].phase,
+                "punching"
+            );
         }
         handle.shutdown();
     }

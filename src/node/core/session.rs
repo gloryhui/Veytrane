@@ -90,6 +90,7 @@ const ATTEMPT_SUPERSEDED: u8 = 3;
 #[derive(Clone, Debug, Default)]
 struct AttemptProgress {
     state: Arc<AtomicU8>,
+    on_punch: Option<(mpsc::Sender<SessionInput>, NodeId, u64)>,
 }
 
 impl AttemptProgress {
@@ -100,15 +101,22 @@ impl AttemptProgress {
     }
 
     fn receive_punch(&self) -> bool {
-        !matches!(
-            self.state.compare_exchange(
-                ATTEMPT_PROBING,
-                ATTEMPT_PUNCH_RECEIVED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ),
-            Err(ATTEMPT_SUPERSEDED)
-        )
+        let previous = self.state.compare_exchange(
+            ATTEMPT_PROBING,
+            ATTEMPT_PUNCH_RECEIVED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        if previous.is_ok()
+            && let Some((inputs, peer, generation)) = &self.on_punch
+        {
+            let _ = inputs.try_send(SessionInput::PeerProgress {
+                peer: *peer,
+                generation: *generation,
+                state: PeerLifecycle::Authenticating,
+            });
+        }
+        previous != Err(ATTEMPT_SUPERSEDED)
     }
 
     fn try_supersede(&self) -> bool {
@@ -4500,6 +4508,14 @@ async fn run_session<B>(
                 generation,
                 state,
             })) => {
+                if state == PeerLifecycle::Authenticating
+                    && !matches!(
+                        peers.state(peer),
+                        Some(PeerLifecycle::PeerPending | PeerLifecycle::Punching)
+                    )
+                {
+                    continue;
+                }
                 if peers.transition(peer, generation, state.clone()) {
                     emit_peer_state(&events, peer, generation, state.clone()).await;
                     if state == PeerLifecycle::Authenticating {
@@ -6236,7 +6252,10 @@ async fn start_peer_attempt(
         }));
         relay
     });
-    let progress = AttemptProgress::default();
+    let progress = AttemptProgress {
+        on_punch: Some((inputs.clone(), peer, generation)),
+        ..Default::default()
+    };
     let task_progress = progress.clone();
     let (cancel, cancelled) = watch::channel(false);
     let join = tokio::spawn(async move {
@@ -6300,17 +6319,8 @@ async fn run_peer_attempt(
     options: AttemptOptions,
     password: Option<SecretPassword>,
     progress: AttemptProgress,
-    mut cancel: watch::Receiver<bool>,
+    cancel: watch::Receiver<bool>,
 ) -> std::result::Result<(), String> {
-    tokio::select! {
-        biased;
-        _ = wait_for_attempt_cancel(Some(&mut cancel)) => return Ok(()),
-        _ = inputs.send(SessionInput::PeerProgress {
-            peer,
-            generation,
-            state: PeerLifecycle::Authenticating,
-        }) => {}
-    }
     let (selected_route, guard) = race_peer_paths_observed(
         route,
         paths,

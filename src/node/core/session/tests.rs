@@ -111,7 +111,7 @@ async fn ipv6_desktop_responder_authenticates_password_without_any_punch_respons
         .unwrap();
     time::timeout(Duration::from_secs(5), async {
             while let Some(event) = events.recv().await {
-                if matches!(event, SessionEvent::PeerState { peer, state: PeerLifecycle::Authenticating, .. } if peer == client.node_id()) { return; }
+                if matches!(event, SessionEvent::PeerState { peer, state: PeerLifecycle::Punching, .. } if peer == client.node_id()) { return; }
             }
             panic!("desktop stopped before pending attempt");
         }).await.unwrap();
@@ -151,7 +151,7 @@ async fn ipv6_desktop_responder_authenticates_password_without_any_punch_respons
     assert!(inspect(&handle).await.is_empty());
     time::timeout(Duration::from_secs(5), async {
         while let Some(event) = events.recv().await {
-            if matches!(event, SessionEvent::PeerState { peer, state: PeerLifecycle::Authenticating, .. } if peer == client.node_id()) {
+            if matches!(event, SessionEvent::PeerState { peer, state: PeerLifecycle::Punching, .. } if peer == client.node_id()) {
                 return;
             }
         }
