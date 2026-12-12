@@ -222,23 +222,29 @@ python3 scripts/update-service-navigation.py --ssh-host ubuntu
 
 1. 先看「历史」。选择设备和故障时间，勾选「仅异常」定位失败行。记下连接编号，取消「仅异常」后按完整编号查询，查看失败前后的事件。页面时间为 UTC+8。监听、信令或网络初始化可能尚未分配连接编号，排查这类故障时清空编号并选择全部设备。
 2. 「导出 JSON」只导出当前筛选结果。历史保留阶段、结果、耗时、系统错误码和数值指标，用摘要替代设备、映射和连接标识。编号用于关联同一本机的记录。两端对照时用时间、方向和阶段匹配。
-3. 需要复现时，在操作前点「开始采集」，复现后点「停止」。默认 90 秒，可选 5、15 或 60 分钟。界面显示数据目录下的 `diagnostics/capture-*.jsonl` 文件名。关闭页面只停止前台查询，采集会持续到手动停止或达到上限。
+3. 需要复现时，在操作前点「开始采集」，复现后点「停止」。默认 90 秒，可选 5、15 或 60 分钟。关闭页面只停止前台查询。采集结束后页面显示 `diagnostics/capture-*.jsonl` 文件名、结束原因、写入条数及非零丢弃条数。当前进程保留最近一次结束报告，接口的 `bytes` 字段可用于核对文件大小。
 4. **实时日志和详细采集可能含 IP、端口与完整设备 ID。** 对外排障优先分享历史导出，详细文件留在本机并先检查敏感字段。遇到写入失败或丢弃提示时，检查目录权限、可用空间和采集范围，缺失的记录无法补录。
 
 | 看到的记录 | 下一步检查 |
 |---|---|
-| `udp_bind`、`stun_dns`、`stun_probe`、`candidates` | 对照 IPv4、IPv6 的绑定、解析、映射及候选数量。无信令地址直连可跳过 STUN。 |
-| `signal_dns`、`signal_tcp`、`signal_tls`、`register`、`heartbeat` | 按顺序检查解析、连接、握手、登记和心跳写入。心跳写入成功只说明本端写入成功。 |
-| `lookup`、`punch`、`dial`、`accept`、`relay` | 区分等待对端、打洞超时、接入失败和中继选择。用 `transport` 结果或详细文件的 `session_winner.path_kind` 核对最终路径。 |
+| `udp_bind`、`stun_dns`、`stun_probe`、`candidates` | 两个地址族并行准备，每族默认共用 3 秒 STUN 时限，DNS 最多用一半。后续测试超时仍可保留首次公网映射。没有公网映射时检查本地候选，无信令地址直连可跳过 STUN。 |
+| `signal_dns`、`signal_tcp`、`signal_tls`、`register`、`heartbeat` | 心跳出站成功表示已写入，入站成功表示收到 Pong。默认每 60 秒发送，注册后或上次 Pong 后 150 秒未收到确认会重连信令、重发仍挂起的查询，已认证的 P2P 通道继续使用。 |
+| `lookup`、`punch`、`dial`、`accept`、`relay` | 按连接编号看各次拨号的 `family`、`route`、`elapsedMs` 和结果。`cancelled` 可能是另一条路径已胜出。以 `transport` 的 `direct` 或 `relay` 和详细文件的 `session_winner.path_kind` 核实实际选路。中继时地址族指本机到中继的一段。 |
 | `identity`、`hello_*`、`ready_*`、`authorization` | 核对身份、协商收发和授权结果。详细文件的 `session_quic_negotiation` 提供流偏移、FIN 和关闭信息。 |
-| `listener`、`forward_wait`、`forward_open`、`forward_bridge` | 依次排查本机端口、等待认证、服务发布与授权、目标连接及转发中断。已认证后出现 `forward_open` 失败时先核对目标服务。 |
+| `listener`、`forward_wait` | Agent 冷启动时端口占用只影响对应映射，重试间隔从 0.5 秒逐步增加到 30 秒。若已监听但在等待连接，继续查设备配对和授权。保存新配置时仍会先验证新监听能否建立。 |
+| `forward_open`、`forward_bridge` | `unknown_service` 先查服务是否已发布且对当前设备可见，`service_busy` 查并发额度，`target_unavailable` 查远端目标监听，`service_timeout` 查目标响应耗时。 |
+| `http_probe` | Sub2API 专用客户端在状态变化时记录状态码和耗时。2xx、301、302、303、307、308 允许首次打开浏览器。401、403 核对应用授权，404、5xx 核对上游服务。收到这些 HTTP 错误时设备通道仍可用。 |
 | `port_rotation`、`republish`、`recovery` | 对照旧连接关闭和新连接建立的先后顺序。详细模式约每 5 秒记录活动连接的 `session_quic_quality`，可查看 RTT、MTU、丢包与拥塞窗口。 |
 
 Agent、Live 两端和 Sub2API 两端默认在各自的 `diagnostics/history-*.json` 保存脱敏历史。每段最多 256 条，达到条数或跨 UTC 日时轮换，最多 8 段，共 2048 条。详细采集独立保存，每份最多 1 MiB、4096 条或 3600 秒，先到即停。管理台已有 8 份 `capture-*.jsonl` 时拒绝新建，需先将旧文件移至安全位置。
 
+出现「历史不完整」时，`skippedSegments` 表示跳过的损坏或不兼容分段数。读取与轮换保留这些原文件，其余分段仍可用。所有分段都损坏时会停止写入历史。先保留排障文件，再检查磁盘、文件权限和程序版本。降级前先导出所需记录，旧版本可能无法读取新增字段。
+
 `p2p-agent`、`live-gateway`、`live-viewer`、`p2p-sub2api-gateway` 启动时可加 `--diagnostic-log <新文件的绝对路径> --diagnostic-seconds 90`。父目录须已存在，路径中不能含符号链接或重解析点。固定版 `sub2api-client` 通过 `VEYTRANE_DIAGNOSTIC_LOG` 和 `VEYTRANE_DIAGNOSTIC_SECONDS` 环境变量采集，仍然无命令行参数。为排查启动阶段的问题，应在启动前配置采集。
 
-Live 两端默认 `--ip-family dual-stack`，可指定 `ipv4-only` 或 `ipv6-only` 排查单栈问题。观看端和 Sub2API 专用客户端收到信令确认目标尚未上线后，会保留本次配对请求，目标上线后继续连接。普通手动查询保留 15 秒超时。
+Live 两端默认 `--ip-family dual-stack`，可指定 `ipv4-only` 或 `ipv6-only` 排查单栈问题。双栈信令配对有可用 IPv6 候选时，发起端先尝试 IPv6，IPv4 延后 200 毫秒参与竞速。只有 IPv4 候选时直接尝试 IPv4。
+
+观看端和 Sub2API 专用客户端收到信令确认目标尚未上线后，会保留本次配对请求，目标上线后继续连接。普通手动查询保留 15 秒超时。客户端与信令服务均更新后，查询被拒绝会立即通知对应设备及其等待中的映射。旧服务端返回的通用拒绝只记入信令诊断，未能关联的普通查询仍按超时处理。
 
 ## 验证
 
