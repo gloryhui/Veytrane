@@ -806,6 +806,52 @@ async fn three_agent_processes_unified_files_directory_four_forwards_and_revocat
 }
 
 #[tokio::test]
+async fn occupied_startup_port_recovers_without_disabling_other_rules() {
+    let sandbox = Sandbox::new();
+    let mut node = Node::init(sandbox.0.join("node"));
+    let peer = Identity::generate().node_id().to_hex();
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let blocked = occupied.local_addr().unwrap();
+    let healthy = free_tcp();
+    let mut settings = ConfigRecord::load(&node.root.join("node.json"))
+        .unwrap()
+        .settings
+        .redacted();
+    settings["forwards"] = json!([
+        forward("blocked", &peer, blocked),
+        forward("healthy", &peer, healthy)
+    ]);
+    settings["service_ids"] = json!({"blocked":"echo","healthy":"echo"});
+    offline(&node, settings);
+    node.start().await;
+    let status = node.ok(Api::Status).await;
+    let rules = status["forwards"]["rules"].as_array().unwrap();
+    let failed = rules.iter().find(|rule| rule["id"] == "blocked").unwrap();
+    assert_eq!(failed["listening"], false);
+    assert!(failed["last_error"].is_string());
+    assert!(TcpListener::bind(healthy).is_err());
+    drop(occupied);
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            let status = node.ok(Api::Status).await;
+            let rules = status["forwards"]["rules"].as_array().unwrap();
+            if rules.len() == 2
+                && rules
+                    .iter()
+                    .all(|rule| rule["listening"] == true && rule["last_error"].is_null())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(TcpListener::bind(blocked).is_err());
+    node.stop().await;
+}
+
+#[tokio::test]
 async fn agent_process_config_transaction_idempotency_restart_and_ownership() {
     let sandbox = Sandbox::new();
     let mut node = Node::init(sandbox.0.join("node"));

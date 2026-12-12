@@ -234,9 +234,14 @@ impl Agent {
             }
         }
         let mut forwards = self.forwards.lock().await;
-        let prepared = forwarding::prepare(&forwards, &settings, &self.control, None)
-            .await
-            .map_err(|e| e.to_string())?;
+        let prepared = forwarding::prepare(
+            &forwards,
+            &settings,
+            &self.control,
+            forwarding::PrepareMode::Apply,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
         let record = ConfigRecord {
             schema_version: 1,
             revision: current.revision.checked_add(1).ok_or("revision已耗尽")?,

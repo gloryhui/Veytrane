@@ -236,7 +236,14 @@ pub async fn run_client(embedded_profile: &str) -> io::Result<()> {
         let mut waiting = session.wait_for_online(peer);
         let (control, mut events) = runtime::spawn(identity.clone(), session)?;
         let mut forwards = ForwardManager::default();
-        let prepared = match forwarding::prepare(&forwards, &settings, &control, None).await {
+        let prepared = match forwarding::prepare(
+            &forwards,
+            &settings,
+            &control,
+            forwarding::PrepareMode::Apply,
+        )
+        .await
+        {
             Ok(plan) => plan,
             Err(_) => {
                 stop_control(control).await;

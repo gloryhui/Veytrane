@@ -455,7 +455,14 @@ pub async fn run_viewer(
         let mut waiting = config.wait_for_online(peer);
         let (control, mut events) = runtime::spawn(identity.clone(), config)?;
         let mut forwards = ForwardManager::default();
-        let prepared = match forwarding::prepare(&forwards, &s, &control, None).await {
+        let prepared = match forwarding::prepare(
+            &forwards,
+            &s,
+            &control,
+            forwarding::PrepareMode::Apply,
+        )
+        .await
+        {
             Ok(plan) => plan,
             Err(e) => {
                 stop_control(control).await;

@@ -9,7 +9,7 @@ use veytrane_tcp::forwarding::{
     ForwardEvent, ForwardObserver, ForwardOutcome, ForwardStage, PeerConnection, Prepared,
 };
 
-pub(crate) use veytrane_tcp::forwarding::ForwardManager;
+pub(crate) use veytrane_tcp::forwarding::{ForwardManager, PrepareMode};
 
 fn record(event: ForwardEvent<'_>) {
     let generation = event
@@ -47,7 +47,7 @@ pub(crate) async fn prepare(
     manager: &ForwardManager,
     settings: &NodeSettings,
     control: &NodeControl,
-    start: Option<&str>,
+    mode: PrepareMode<'_>,
 ) -> Result<Prepared> {
     let rules = if settings.enable_tcp {
         settings.forwards.as_slice()
@@ -56,7 +56,7 @@ pub(crate) async fn prepare(
     };
     let observer: Arc<ForwardObserver> = Arc::new(record);
     manager
-        .prepare(rules, &settings.service_ids, start, |peer| {
+        .prepare(rules, &settings.service_ids, mode, |peer| {
             let observer = observer.clone();
             async move {
                 let updates = control

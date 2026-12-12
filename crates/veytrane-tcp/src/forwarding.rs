@@ -150,12 +150,21 @@ struct Running {
     stop: watch::Sender<bool>,
     task: JoinHandle<()>,
     error: Arc<std::sync::Mutex<Option<String>>>,
+    bind_error: Arc<std::sync::Mutex<Option<String>>>,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PrepareMode<'rule> {
+    Restore,
+    Apply,
+    Start(&'rule str),
+}
+
 pub struct Prepared {
     known: HashSet<String>,
     forced_start: Option<String>,
     desired: HashMap<String, (SocketAddr, Route)>,
-    additions: HashMap<String, TcpListener>,
+    additions: HashMap<String, std::io::Result<TcpListener>>,
 }
 pub struct ForwardManager {
     suppressed: HashSet<String>,
@@ -176,13 +185,17 @@ impl ForwardManager {
         &self,
         rules: &[TunnelRule],
         service_ids: &HashMap<String, String>,
-        start: Option<&str>,
+        mode: PrepareMode<'_>,
         resolve: Resolve,
     ) -> Result<Prepared>
     where
         Resolve: Fn(NodeId) -> ResolveFuture,
         ResolveFuture: Future<Output = Result<PeerConnection>>,
     {
+        let start = match mode {
+            PrepareMode::Start(rule) => Some(rule),
+            _ => None,
+        };
         let mut plan = Prepared {
             known: rules.iter().map(|r| r.id.clone()).collect(),
             forced_start: start.map(str::to_owned),
@@ -206,40 +219,17 @@ impl ForwardManager {
                 service,
                 rule: rule.id.clone(),
             };
-            if self
-                .active
-                .get(&rule.id)
-                .is_none_or(|old| old.listen != rule.listen || old.task.is_finished())
-            {
+            if self.active.get(&rule.id).is_none_or(|old| {
+                old.listen != rule.listen
+                    || old.task.is_finished()
+                    || (start == Some(rule.id.as_str()) && old.bind_error.lock().unwrap().is_some())
+            }) {
                 // A port swap cannot be prepared while its previous listener owns it.
-                let started = Instant::now();
-                match TcpListener::bind(rule.listen).await {
-                    Ok(listener) => {
-                        notify(
-                            diagnostic.as_ref(),
-                            &rule.id,
-                            None,
-                            ForwardStage::Listener,
-                            ForwardOutcome::Ready,
-                            Some(started.elapsed()),
-                            None,
-                            None,
-                        );
-                        plan.additions.insert(rule.id.clone(), listener);
-                    }
-                    Err(error) => {
-                        notify(
-                            diagnostic.as_ref(),
-                            &rule.id,
-                            None,
-                            ForwardStage::Listener,
-                            ForwardOutcome::Failed,
-                            Some(started.elapsed()),
-                            error.raw_os_error(),
-                            None,
-                        );
-                        return Err(error.into());
-                    }
+                let listener = bind_listener(rule.listen, diagnostic.as_ref(), &rule.id).await;
+                if mode != PrepareMode::Restore {
+                    plan.additions.insert(rule.id.clone(), Ok(listener?));
+                } else {
+                    plan.additions.insert(rule.id.clone(), listener);
                 }
             }
             plan.desired.insert(rule.id.clone(), (rule.listen, route));
@@ -270,10 +260,15 @@ impl ForwardManager {
                 *old.error.lock().unwrap() = None;
                 continue;
             }
-            let listener = plan
+            let initial = plan
                 .additions
                 .remove(&id)
                 .expect("all new listeners are prepared");
+            let bind_error = Arc::new(std::sync::Mutex::new(
+                initial.as_ref().err().map(ToString::to_string),
+            ));
+            let bind_status = bind_error.clone();
+            let mut listener = initial.ok();
             let (routes, mut current) = watch::channel(route);
             let (stop, mut stopped) = watch::channel(false);
             let error = Arc::new(std::sync::Mutex::new(None));
@@ -282,7 +277,27 @@ impl ForwardManager {
             let slots = Arc::new(Semaphore::new(DEFAULT_MAX_TUNNEL_STREAMS));
             let rule = id.clone();
             let task = tokio::spawn(async move {
+                let mut delay = Duration::from_millis(500);
                 loop {
+                    let Some(socket) = listener.as_ref() else {
+                        tokio::select! {
+                            biased;
+                            _ = stopped.changed() => break,
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                        let diagnostic = current.borrow().peer.diagnostic.clone();
+                        match bind_listener(listen, diagnostic.as_ref(), &rule).await {
+                            Ok(socket) => {
+                                listener = Some(socket);
+                                *bind_status.lock().unwrap() = None;
+                            }
+                            Err(error) => {
+                                *bind_status.lock().unwrap() = Some(error.to_string());
+                            }
+                        }
+                        delay = (delay * 2).min(Duration::from_secs(30));
+                        continue;
+                    };
                     tokio::select! {
                         biased;
                         _ = stopped.changed() => break,
@@ -291,9 +306,12 @@ impl ForwardManager {
                                 break;
                             }
                         }
-                        accepted = listener.accept() => {
+                        accepted = socket.accept() => {
                             let (tcp, _) = match accepted {
-                                Ok(connection) => connection,
+                                Ok(connection) => {
+                                    delay = Duration::from_millis(500);
+                                    connection
+                                }
                                 Err(error) => {
                                     let stable_id = current.borrow().peer.stable_id();
                                     let diagnostic = current.borrow().peer.diagnostic.clone();
@@ -307,9 +325,20 @@ impl ForwardManager {
                                         error.raw_os_error(),
                                         None,
                                     );
-                                    *errors.lock().unwrap() =
-                                        Some(error.to_string().chars().take(256).collect());
-                                    break;
+                                    use std::io::ErrorKind;
+                                    if matches!(error.kind(), ErrorKind::ConnectionAborted
+                                        | ErrorKind::ConnectionReset | ErrorKind::Interrupted
+                                        | ErrorKind::WouldBlock)
+                                    {
+                                        tokio::select! {
+                                            _ = stopped.changed() => break,
+                                            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                                        }
+                                    } else {
+                                        *bind_status.lock().unwrap() = Some(error.to_string());
+                                        listener = None;
+                                    }
+                                    continue;
                                 }
                             };
                             let Ok(permit) = slots.clone().try_acquire_owned() else {
@@ -363,6 +392,7 @@ impl ForwardManager {
                     stop,
                     task,
                     error,
+                    bind_error,
                 },
             );
         }
@@ -383,19 +413,22 @@ impl ForwardManager {
             rules: self
                 .active
                 .iter()
-                .map(|(id, running)| RuleStatus {
-                    id: id.clone(),
-                    listen: running.listen,
-                    listening: !running.task.is_finished(),
-                    peer_ready: running
-                        .route
-                        .borrow()
-                        .peer
-                        .updates
-                        .borrow()
-                        .as_ref()
-                        .is_some_and(|connection| connection.close_reason().is_none()),
-                    last_error: running.error.lock().unwrap().clone(),
+                .map(|(id, running)| {
+                    let bind_error = running.bind_error.lock().unwrap().clone();
+                    RuleStatus {
+                        id: id.clone(),
+                        listen: running.listen,
+                        listening: bind_error.is_none() && !running.task.is_finished(),
+                        peer_ready: running
+                            .route
+                            .borrow()
+                            .peer
+                            .updates
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|connection| connection.close_reason().is_none()),
+                        last_error: bind_error.or_else(|| running.error.lock().unwrap().clone()),
+                    }
                 })
                 .collect(),
         }
@@ -408,6 +441,30 @@ impl ForwardManager {
         self.owner.shutdown().await;
     }
 }
+async fn bind_listener(
+    listen: SocketAddr,
+    diagnostic: Option<&PeerDiagnostic>,
+    rule: &str,
+) -> std::io::Result<TcpListener> {
+    let started = Instant::now();
+    let result = TcpListener::bind(listen).await;
+    notify(
+        diagnostic,
+        rule,
+        None,
+        ForwardStage::Listener,
+        if result.is_ok() {
+            ForwardOutcome::Ready
+        } else {
+            ForwardOutcome::Failed
+        },
+        Some(started.elapsed()),
+        result.as_ref().err().and_then(std::io::Error::raw_os_error),
+        None,
+    );
+    result
+}
+
 async fn open(tcp: tokio::net::TcpStream, route: Route) -> Result<()> {
     let diagnostic = route.peer.diagnostic.clone();
     let wait_started = Instant::now();
@@ -526,8 +583,9 @@ mod tests {
         let services = HashMap::from([(rule.id.clone(), "test".to_owned())]);
         let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
         let manager = ForwardManager::default();
+        let rules = std::slice::from_ref(&rule);
         let result = manager
-            .prepare(std::slice::from_ref(&rule), &services, None, |peer| {
+            .prepare(rules, &services, PrepareMode::Apply, |peer| {
                 let sender = sender.clone();
                 async move {
                     let observer = Arc::new(move |event: ForwardEvent<'_>| {

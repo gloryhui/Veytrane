@@ -332,9 +332,14 @@ impl Agent {
                     return Err("转发规则不存在或已禁用".into());
                 }
                 let mut forwards = self.forwards.lock().await;
-                let plan = forwarding::prepare(&forwards, &record.settings, &self.control, Some(&rule))
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let plan = forwarding::prepare(
+                    &forwards,
+                    &record.settings,
+                    &self.control,
+                    forwarding::PrepareMode::Start(&rule),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
                 let retired = forwards.commit(plan);
                 drop(forwards);
                 for task in retired {
@@ -644,9 +649,14 @@ async fn run_with_recovery(
     {
         let record = agent.config.lock().await;
         let mut forwards = agent.forwards.lock().await;
-        let plan = forwarding::prepare(&forwards, &record.settings, &agent.control, None)
-            .await
-            .map_err(io::Error::other)?;
+        let plan = forwarding::prepare(
+            &forwards,
+            &record.settings,
+            &agent.control,
+            forwarding::PrepareMode::Restore,
+        )
+        .await
+        .map_err(io::Error::other)?;
         let _ = forwards.commit(plan);
     }
 
