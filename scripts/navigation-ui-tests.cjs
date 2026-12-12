@@ -71,7 +71,7 @@ const dom=new JSDOM(html,{url:'http://127.0.0.1:3001/',runScripts:'dangerously',
   }
   if(url==='/api/navigation/stop_diagnostics'){
    const body=JSON.parse(options.body);captureCalls.push(['stop',body]);
-   captureFixture={active:false,remainingSeconds:0,dropped:1,file:null};
+   captureFixture={active:false,remainingSeconds:0,dropped:1,file:'capture-fixture.jsonl',records:7,reason:'stopped'};
    return {ok:true,status:200,json:async()=>({result:{...captureFixture}})};
   }
   assert.equal(url,'/api/navigation/state','DOM checks must never issue a mutation');
@@ -534,6 +534,7 @@ async function hostScenario({name,host,hostSource,bootstrapHost=null,assertEdita
    ui('diagnostic-stop').click();await flush();
    assert.deepEqual(captureCalls.at(-1),['stop',{}]);
    assert.match(ui('diagnostic-capture-status').textContent,/已结束.*diagnostics\/capture-fixture\.jsonl/);
+   assert.match(ui('diagnostic-capture-status').textContent,/手动停止.*已写入 7 条.*采集丢弃 1 条/);
    assert.equal(ui('diagnostic-stop').disabled,true);
   });
   await check('history serially loads all pages and maps peer keys only in the local UI',async()=>{

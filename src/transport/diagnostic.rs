@@ -30,24 +30,77 @@ struct Sink {
     records: u64,
 }
 
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CaptureEnd {
+    Stopped,
+    Deadline,
+    RecordLimit,
+    ByteLimit,
+    WriteFailed,
+}
+
+#[derive(serde::Serialize)]
+struct CaptureReport {
+    reason: CaptureEnd,
+    records: u64,
+    bytes: u64,
+}
+
 impl Sink {
-    fn write(&mut self, line: &str) -> bool {
+    fn write(&mut self, line: &str) -> Result<(), CaptureEnd> {
         if Instant::now() >= self.deadline {
-            return false;
+            return Err(CaptureEnd::Deadline);
         }
         let length = line.len() as u64 + 1;
-        if self.records >= MAX_RECORDS || self.bytes.saturating_add(length) > MAX_BYTES {
-            return false;
+        if self.records >= MAX_RECORDS {
+            return Err(CaptureEnd::RecordLimit);
+        }
+        if self.bytes.saturating_add(length) > MAX_BYTES {
+            return Err(CaptureEnd::ByteLimit);
         }
         if self.file.write_all(line.as_bytes()).is_err()
             || self.file.write_all(b"\n").is_err()
             || self.file.flush().is_err()
         {
-            return false;
+            return Err(CaptureEnd::WriteFailed);
         }
         self.bytes += length;
         self.records += 1;
-        true
+        Ok(())
+    }
+
+    fn drain(&mut self, receiver: &mpsc::Receiver<String>, lost: &AtomicU64) -> CaptureEnd {
+        let mut reported = 0;
+        loop {
+            let remaining = self.deadline.saturating_duration_since(Instant::now());
+            let line = match receiver.recv_timeout(remaining) {
+                Ok(line) => line,
+                Err(mpsc::RecvTimeoutError::Timeout) => return CaptureEnd::Deadline,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return CaptureEnd::Stopped,
+            };
+            let total = lost.load(Ordering::Relaxed);
+            if total > reported {
+                if let Err(reason) = self.write(&format!(
+                    r#"{{"ts_unix_ms":{},"event":"diagnostic_overflow","dropped":{total}}}"#,
+                    timestamp_ms()
+                )) {
+                    lost.fetch_add(1, Ordering::Relaxed);
+                    return reason;
+                }
+                reported = total;
+            }
+            if let Err(reason) = self.write(&line) {
+                lost.fetch_add(1, Ordering::Relaxed);
+                return reason;
+            }
+            if self.records == MAX_RECORDS {
+                return CaptureEnd::RecordLimit;
+            }
+            if self.bytes == MAX_BYTES {
+                return CaptureEnd::ByteLimit;
+            }
+        }
     }
 }
 
@@ -55,7 +108,7 @@ const QUEUE_SIZE: usize = 512;
 
 struct Capture {
     sender: SyncSender<String>,
-    writer: JoinHandle<()>,
+    writer: JoinHandle<CaptureReport>,
     deadline: Instant,
     dropped: Arc<AtomicU64>,
     #[cfg(feature = "agent-base")]
@@ -71,23 +124,18 @@ impl Capture {
         let writer = std::thread::Builder::new()
             .name("network-diagnostics".into())
             .spawn(move || {
-                let mut reported = 0;
-                while let Ok(line) =
-                    receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                {
-                    let total = lost.load(Ordering::Relaxed);
-                    if total > reported {
-                        if !sink.write(&format!(
-                            r#"{{"ts_unix_ms":{},"event":"diagnostic_overflow","dropped":{total}}}"#,
-                            timestamp_ms()
-                        )) {
-                            break;
-                        }
-                        reported = total;
-                    }
-                    if !sink.write(&line) || sink.records == MAX_RECORDS || sink.bytes == MAX_BYTES {
-                        break;
-                    }
+                let reason = sink.drain(&receiver, &lost);
+                lost.fetch_add(
+                    receiver.try_iter().take(QUEUE_SIZE).count() as u64,
+                    Ordering::Relaxed,
+                );
+                if reason == CaptureEnd::WriteFailed {
+                    tracing::warn!("网络诊断写入失败，已停止采集");
+                }
+                CaptureReport {
+                    reason,
+                    records: sink.records,
+                    bytes: sink.bytes,
                 }
             })?;
         Ok(Self {
@@ -104,20 +152,35 @@ impl Capture {
         Instant::now() < self.deadline && !self.writer.is_finished()
     }
 
-    fn finish(self) {
+    fn finish(self) -> serde_json::Value {
         drop(self.sender);
-        let _ = self.writer.join();
+        let report = self.writer.join().unwrap_or(CaptureReport {
+            reason: CaptureEnd::WriteFailed,
+            records: 0,
+            bytes: 0,
+        });
+        let mut status = serde_json::json!(report);
+        status["active"] = false.into();
+        status["remainingSeconds"] = 0.into();
+        status["dropped"] = self.dropped.load(Ordering::Relaxed).into();
+        #[cfg(feature = "agent-base")]
+        {
+            status["file"] = self.managed_file.into();
+        }
+        status
     }
 }
 
 static CAPTURE: Mutex<Option<Capture>> = Mutex::new(None);
+static LAST_CAPTURE: Mutex<Option<serde_json::Value>> = Mutex::new(None);
 static CONTROL: Mutex<()> = Mutex::new(());
 
 pub fn stop() {
     let _control = CONTROL.lock().unwrap_or_else(|error| error.into_inner());
     let capture = CAPTURE.lock().ok().and_then(|mut slot| slot.take());
     if let Some(capture) = capture {
-        capture.finish();
+        let report = capture.finish();
+        *LAST_CAPTURE.lock().unwrap_or_else(|error| error.into_inner()) = Some(report);
     }
 }
 
@@ -186,9 +249,22 @@ fn configure_locked(path: &Path, seconds: u64) -> io::Result<()> {
 
 #[cfg(feature = "agent-base")]
 pub(crate) fn capture_status() -> serde_json::Value {
-    let slot = CAPTURE.lock().unwrap_or_else(|error| error.into_inner());
+    let mut slot = CAPTURE.lock().unwrap_or_else(|error| error.into_inner());
+    if slot
+        .as_ref()
+        .is_some_and(|capture| capture.writer.is_finished())
+        && let Some(capture) = slot.take()
+    {
+        *LAST_CAPTURE.lock().unwrap_or_else(|error| error.into_inner()) = Some(capture.finish());
+    }
     let Some(capture) = slot.as_ref() else {
-        return serde_json::json!({"active": false, "remainingSeconds": 0, "dropped": 0});
+        return LAST_CAPTURE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+            .unwrap_or_else(|| {
+                serde_json::json!({"active": false, "remainingSeconds": 0, "dropped": 0})
+            });
     };
     let active = capture.active();
     let remaining = capture.deadline.saturating_duration_since(Instant::now());
@@ -791,7 +867,10 @@ mod tests {
             .sender
             .try_send(r#"{"event":"ready"}"#.into())
             .unwrap();
-        capture.finish();
+        let report = capture.finish();
+        assert_eq!(report["reason"], "stopped");
+        assert_eq!(report["records"], 2);
+        assert_eq!(report["dropped"], 3);
         let lines = std::fs::read_to_string(path).unwrap();
         let entries: Vec<serde_json::Value> = lines
             .lines()
@@ -815,7 +894,11 @@ mod tests {
         assert!(name.starts_with("capture-") && name.ends_with(".jsonl"));
         assert_eq!(Path::new(name).components().count(), 1);
         stop();
-        assert_eq!(capture_status()["active"], false);
+        let report = capture_status();
+        assert_eq!(report["active"], false);
+        assert_eq!(report["reason"], "stopped");
+        assert_eq!(report["file"], name);
+        assert!(report["records"].as_u64().unwrap() >= 1);
         let path = scope.path("diagnostics").join(name);
         let lines = std::fs::read_to_string(&path).unwrap();
         assert!(lines.contains("\"diagnostic_start\""));
@@ -837,29 +920,50 @@ mod tests {
         let scope = TestScope::new("sink-limits");
         let line = r#"{"event":"limit-test"}"#;
 
-        let (mut expired, _) =
-            local_sink(&scope, "deadline.jsonl", Instant::now() - Duration::from_secs(1));
-        assert!(!expired.write(line));
+        let (mut expired, _) = local_sink(
+            &scope,
+            "deadline.jsonl",
+            Instant::now() - Duration::from_secs(1),
+        );
+        assert_eq!(expired.write(line), Err(CaptureEnd::Deadline));
         assert_eq!(expired.file.metadata().unwrap().len(), 0);
 
-        let (mut records, _) =
-            local_sink(&scope, "records.jsonl", Instant::now() + Duration::from_secs(30));
+        let (mut records, _) = local_sink(
+            &scope,
+            "records.jsonl",
+            Instant::now() + Duration::from_secs(30),
+        );
         records.records = MAX_RECORDS - 1;
-        assert!(records.write(line));
+        records.write(line).unwrap();
         let written = records.file.metadata().unwrap().len();
-        assert!(!records.write(line));
+        assert_eq!(records.write(line), Err(CaptureEnd::RecordLimit));
         assert_eq!(records.file.metadata().unwrap().len(), written);
         assert_eq!(records.records, MAX_RECORDS);
 
-        let (mut bytes, _) =
-            local_sink(&scope, "bytes.jsonl", Instant::now() + Duration::from_secs(30));
+        let (mut bytes, _) = local_sink(
+            &scope,
+            "bytes.jsonl",
+            Instant::now() + Duration::from_secs(30),
+        );
         let line_len = line.len() as u64 + 1;
         bytes.bytes = MAX_BYTES - line_len;
-        assert!(bytes.write(line));
+        bytes.write(line).unwrap();
         let written = bytes.file.metadata().unwrap().len();
-        assert!(!bytes.write(line));
+        assert_eq!(bytes.write(line), Err(CaptureEnd::ByteLimit));
         assert_eq!(bytes.file.metadata().unwrap().len(), written);
         assert_eq!(bytes.bytes, MAX_BYTES);
+        let (mut broken, path) = local_sink(
+            &scope,
+            "write-failed.jsonl",
+            Instant::now() + Duration::from_secs(30),
+        );
+        broken.file = File::open(path).unwrap();
+        let capture = Capture::start(broken).unwrap();
+        capture.sender.send(line.into()).unwrap();
+        let report = capture.finish();
+        assert_eq!(report["reason"], "write_failed");
+        assert_eq!(report["records"], 0);
+        assert_eq!(report["dropped"], 1);
     }
 
     #[test]
@@ -898,7 +1002,7 @@ mod tests {
             bytes: 0,
             records: 0,
         };
-        assert!(sink.write(r#"{"event":"local_sink","value":7}"#));
+        sink.write(r#"{"event":"local_sink","value":7}"#).unwrap();
         drop(sink);
 
         let contents = std::fs::read_to_string(&path).unwrap();

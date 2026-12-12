@@ -1634,16 +1634,21 @@ function renderLogs(jumpToEnd=false){
 function showLogStatus(){
  logStatus.textContent=[logError||(logPaused?'已暂停':!logEpoch?'正在读取日志…':''),logGap?'部分早期日志已超出保留范围。':''].filter(Boolean).join(' ');
 }
+const captureEnd={stopped:'手动停止',deadline:'时间到',record_limit:'达到条数上限',byte_limit:'达到文件大小上限',write_failed:'写入失败'};
 function setCapture(value={}){
  const active=value.active===true;
  const file=typeof value.file==='string'&&/^capture-[\w-]+\.jsonl$/.test(value.file)?value.file:null;
- captureState={active,remainingSeconds:active?(safeInt(value.remainingSeconds)??0):0,dropped:safeInt(value.dropped)??0,file:active?file:file||captureState.file};
+ const reason=typeof value.reason==='string'&&Object.hasOwn(captureEnd,value.reason)?captureEnd[value.reason]:null;
+ captureState={active,remainingSeconds:active?(safeInt(value.remainingSeconds)??0):0,dropped:safeInt(value.dropped)??0,file:active?file:file||captureState.file,reason,records:safeInt(value.records)};
 }
 function renderCaptureStatus(){
  const parts=[];
  if(captureError)parts.push(captureError);
  if(captureState.active)parts.push('采集中','剩余 '+captureState.remainingSeconds+' 秒');
- else parts.push(captureState.file?'已结束':'未采集');
+ else if(captureState.reason){
+  parts.push('已结束',captureState.reason);
+  if(captureState.records!==null)parts.push('已写入 '+captureState.records+' 条');
+ }else parts.push(captureState.file?'已结束':'未采集');
  if(captureState.dropped)parts.push('采集丢弃 '+captureState.dropped+' 条');
  if(captureState.file)parts.push('diagnostics/'+captureState.file);
  if(historyHealth.failed)parts.push('历史写入失败');
