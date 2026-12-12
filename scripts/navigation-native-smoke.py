@@ -45,16 +45,17 @@ def main():
     assert agent.is_file() and node.is_file()
     checks = []
     # Keep the production Unix socket path below macOS's sockaddr_un limit.
-    temporary_parent = "/tmp" if sys.platform == "darwin" else None
-    with tempfile.TemporaryDirectory(prefix="vnav-", dir=temporary_parent) as directory:
+    temporary_parent = os.environ.get("TMPDIR") or ("/tmp" if sys.platform == "darwin" else None)
+    with tempfile.TemporaryDirectory(prefix="v-", dir=temporary_parent) as directory:
         root = Path(directory).resolve()
+        environment = dict(os.environ, HOME=str(root), USERPROFILE=str(root))
         data = root / "node"
         navigation = root / "navigation"
         navigation.mkdir(mode=0o700)
         command = [str(node), "--data-dir", str(data)]
 
         def cli(*parts):
-            result = subprocess.run(command + list(parts), capture_output=True,
+            result = subprocess.run(command + list(parts), capture_output=True, env=environment,
                                     text=True, encoding="utf-8", timeout=20)
             assert result.returncode == 0, result.stderr
             value = json.loads(result.stdout)
@@ -63,6 +64,8 @@ def main():
 
         cli("init")
         record = json.loads((data / "node.json").read_text(encoding="utf-8"))
+        record["settings"]["direct"]["lan_discovery"] = False
+        assert not record["settings"]["signal_server"] and not record["settings"]["relay_server"]
         listen = free_port()
         record["settings"]["forwards"] = [{
             "id": "isolated-navigation-rule",
@@ -90,6 +93,7 @@ def main():
         })
         origin = f"http://127.0.0.1:{port}"
         token = None
+        local_http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
         def http(path="/", body=None):
             headers = {"X-Navigation-Client": "1", "Origin": origin}
@@ -100,7 +104,7 @@ def main():
                 origin + path, headers=headers,
                 data=None if body is None else json.dumps(body).encode(),
             )
-            with urllib.request.urlopen(request, timeout=15) as response:
+            with local_http.open(request, timeout=15) as response:
                 content = response.read()
                 assert response.headers["Cache-Control"] == "no-store"
                 return content if path in ("/", "/service-navigation.html") else json.loads(content)
@@ -124,8 +128,10 @@ def main():
         with (root / "agent.log").open("w", encoding="utf-8") as log:
             process = subprocess.Popen(
                 [str(agent), "--data-dir", str(data), "--navigation-config",
-                 str(navigation / "config.json")], stdout=log, stderr=log)
+                 str(navigation / "config.json")], stdout=log, stderr=log, env=environment)
             try:
+                print(f"Isolated Agent PID {process.pid} started {time.strftime('%Y-%m-%d %H:%M:%S')}",
+                      file=sys.stderr, flush=True)
                 bootstrap = until(lambda: http("/api/navigation/bootstrap"))
                 token = bootstrap["token"]
                 assert bootstrap["host"]["name"] == "隔离测试节点"
@@ -136,6 +142,15 @@ def main():
                 assert initial["navigation"]["services"][0]["remoteLabel"] == "远端 隔离远端"
                 checks.append("Rust serves the existing HTML and API from one Agent")
 
+                peer_key = initial["nodes"][0]["peerKey"]
+                assert isinstance(peer_key, int) and 0 <= peer_key < 2**53
+                assert not api("logs", {})["capture"]["active"]
+                capture = api("start_diagnostics", {"seconds": 90})
+                name = capture["file"]
+                assert capture["active"] and Path(name).name == name
+                assert name.startswith("capture-") and name.endswith(".jsonl")
+                assert api("diagnostic_history", {})["capture"]["active"]
+
                 operation = uuid.uuid4().hex
                 body = {"rule": "isolated-navigation-rule", "operation": operation}
                 stopped = api("stop", body)
@@ -145,6 +160,31 @@ def main():
                 api("start", {**body, "operation": uuid.uuid4().hex})
                 assert api("state", {})["rules"][0]["listening"]
                 checks.append("single-rule operations are idempotent and retain saved configuration")
+
+                assert not api("stop_diagnostics", {})["active"]
+                private_log = data / "diagnostics" / name
+                if os.name == "posix":
+                    assert private_log.stat().st_mode & 0o777 == 0o600
+                raw = private_log.read_text(encoding="utf-8")
+                assert token not in raw and "isolated-navigation-rule" not in raw
+                events = [json.loads(line) for line in raw.splitlines()]
+                assert events[0]["event"] == "diagnostic_start"
+                listener = next(event for event in events if event["event"] == "network_stage"
+                                and event["stage"] == "listener" and event["outcome"] == "ready")
+                assert listener["peer"] == "a" * 32
+
+                def listener_history():
+                    page = api("diagnostic_history", {})
+                    assert not page["capture"]["active"] and not page["history"]["failed"]
+                    serialized = json.dumps(page)
+                    for sensitive in ("a" * 32, "127.0.0.1", "isolated-navigation-rule", token):
+                        assert sensitive not in serialized
+                    return next((entry for entry in page["entries"] if entry["stage"] == "listener"
+                                 and entry["peer"] == peer_key and entry["outcome"] == "ready"
+                                 and entry["metrics"]["rule"] == listener["metrics"]["rule"]), None)
+
+                saved = until(listener_history)
+                checks.append("private capture and redacted history correlate the same local listener")
 
                 restarted = api("restart_agent", {
                     "confirm": "restart_all", "operation": uuid.uuid4().hex,
@@ -166,6 +206,9 @@ def main():
                 assert http("/api/navigation/bootstrap")["token"] == token
                 assert digest(data / "identity.key") == identity_before
                 assert digest(data / "node.json") == config_before
+                assert saved in api("diagnostic_history", {})["entries"]
+                assert private_log.read_text(encoding="utf-8") == raw
+                checks.append("core restart retains history and leaves the stopped capture unchanged")
                 checks.append("core restart retains the HTTP host, identity, configuration and listener")
 
                 preview = api("preview", {"id": "isolated-navigation-rule", "remove": True})
