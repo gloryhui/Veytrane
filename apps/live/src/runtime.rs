@@ -345,6 +345,7 @@ pub async fn run_gateway(
     crate::storage::permissions::ensure_directory(root)?;
     let _lock = InstanceLock::acquire(&root.join("gateway.lock")).map_err(error)?;
     let identity = Identity::load(&root.join("identity.key")).map_err(error)?;
+    let _history = crate::transport::diagnostic::history::start(root);
     let profile: GatewayProfile =
         serde_json::from_slice(&std::fs::read(root.join("gateway.json"))?)
             .map_err(|_| error("直播网关配置无效"))?;
@@ -442,6 +443,7 @@ pub async fn run_viewer(
         .map_err(|_| error("观看程序已启动或身份目录不可用"))?;
     let s = profile.settings(root.clone())?;
     let identity = Identity::load_or_create(&root.join("identity.key")).map_err(error)?;
+    let _history = crate::transport::diagnostic::history::start(&root);
     let peer = NodeId::from_hex(&profile.server_node_id).map_err(error)?;
     let password = SecretPassword::new(profile.password).map_err(error)?;
     let shutdown = tokio::signal::ctrl_c();

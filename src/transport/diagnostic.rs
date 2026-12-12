@@ -1,4 +1,6 @@
 use super::live_log::{Level, record};
+pub(crate) mod history;
+use history::{Metrics, Outcome, Stage, note};
 use crate::identity::NodeId;
 use crate::nat::punch::PunchToken;
 use sha2::{Digest, Sha256};
@@ -291,6 +293,13 @@ pub fn startup(max_seconds: u64) {
 }
 
 pub(crate) fn socket_error(operation: &'static str, error: &io::Error, packet_loss: bool) {
+    note(
+        None,
+        None,
+        if operation.starts_with("send") { Stage::UdpSend } else { Stage::UdpReceive },
+        if packet_loss { Outcome::PacketLoss } else { Outcome::Failed },
+        Metrics { os_error: error.raw_os_error(), ..Default::default() },
+    );
     record(
         None,
         None,
@@ -310,6 +319,33 @@ pub(crate) fn socket_error(operation: &'static str, error: &io::Error, packet_lo
             }
         ),
     );
+}
+
+pub(crate) fn network_event(
+    peer: Option<NodeId>,
+    stage: &'static str,
+    outcome: &'static str,
+    elapsed: Duration,
+    os_error: Option<i32>,
+) {
+    let stage = match stage {
+        "udp_bind" => Stage::UdpBind,
+        "stun_dns" => Stage::StunDns,
+        "stun_probe" => Stage::StunProbe,
+        "candidates" => Stage::Candidates,
+        _ => Stage::Network,
+    };
+    let outcome = match outcome {
+        "ready" => Outcome::Ready,
+        "timeout" => Outcome::Timeout,
+        "unavailable" => Outcome::Unavailable,
+        _ => Outcome::Failed,
+    };
+    note(peer, None, stage, outcome, Metrics {
+        elapsed_ms: Some(elapsed.as_millis() as u64),
+        os_error,
+        ..Default::default()
+    });
 }
 
 pub fn punch_send_ok(local: Option<SocketAddr>, token: &PunchToken, target: SocketAddr) {
@@ -567,12 +603,12 @@ mod tests {
 
     static NEXT_SCOPE: AtomicU64 = AtomicU64::new(0);
 
-    struct TestScope {
+    pub(super) struct TestScope {
         root: PathBuf,
     }
 
     impl TestScope {
-        fn new(name: &str) -> Self {
+        pub(super) fn new(name: &str) -> Self {
             let nonce = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -586,7 +622,7 @@ mod tests {
             Self { root }
         }
 
-        fn path(&self, name: &str) -> PathBuf {
+        pub(super) fn path(&self, name: &str) -> PathBuf {
             self.root.join(name)
         }
     }

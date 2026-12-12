@@ -141,6 +141,7 @@ pub async fn run_gateway(root: &Path) -> io::Result<()> {
     private_access::ensure_directory(root)?;
     let _lock = InstanceLock::acquire(&root.join("gateway.lock")).map_err(error)?;
     let identity = Identity::load(&root.join("identity.key")).map_err(error)?;
+    let _history = crate::transport::diagnostic::history::start(root);
     let profile: GatewayProfile =
         serde_json::from_slice(&std::fs::read(root.join("gateway.json"))?)
             .map_err(|_| error("专用网关配置无效"))?;
@@ -219,6 +220,7 @@ pub async fn run_client(embedded_profile: &str) -> io::Result<()> {
         .map_err(|_| error("程序已经启动，或无法访问本机数据目录"))?;
     let settings = profile.settings(root.clone())?;
     let identity = Identity::load_or_create(&root.join("identity.key")).map_err(error)?;
+    let _history = crate::transport::diagnostic::history::start(&root);
     println!(
         "Veytrane for Sub2API\n本地地址：{LOCAL_URL}\n设备身份：{}\n保持此窗口运行；按 Ctrl+C 停止。",
         identity.node_id()

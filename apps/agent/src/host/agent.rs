@@ -554,6 +554,7 @@ async fn run_with_recovery(
     let _identity_lock =
         crate::identity::acquire_identity_lease(identity.node_id()).map_err(io::Error::other)?;
     crate::transport::live_log::enable();
+    let _history = crate::transport::diagnostic::history::start(&paths.root);
     let mut session = record.settings.session().map_err(io::Error::other)?;
     session.tunnel_rules.clear();
     let capabilities = ActiveCapabilities {
