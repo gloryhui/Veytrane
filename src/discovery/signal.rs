@@ -645,6 +645,12 @@ mod tests {
                 a.next_event().await.unwrap(),
                 SignalMessage::Error { .. }
             ));
+            a.request_peer_candidates(second, 73, Some(&[fresh]))
+                .unwrap();
+            assert!(matches!(
+                a.next_event().await.unwrap(),
+                SignalMessage::LookupRejected { node_id, generation: 73, .. } if node_id == second
+            ));
             let reg = registry.lock().await;
             let records = reg.recovery.values().next().unwrap();
             assert!(records.contains_key(&first));

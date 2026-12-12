@@ -703,7 +703,7 @@ async fn handle_signal_io(
             }
         };
 
-        let message = match SignalMessage::decode(&payload) {
+        let (message, lookup_generation) = match SignalMessage::decode_request(&payload) {
             Ok(message) => message,
             Err(err) => {
                 tracing::warn!(error = %err, "信令消息解析失败");
@@ -974,6 +974,17 @@ async fn handle_signal_io(
                 }
             }
             SignalMessage::Lookup { node_id: target } => {
+                let reject_lookup = |reason: String| {
+                    let message = match lookup_generation {
+                        Some(generation) => SignalMessage::LookupRejected {
+                            node_id: target,
+                            generation,
+                            reason,
+                        },
+                        None => SignalMessage::Error { reason },
+                    };
+                    send_or_close(&outbox, message)
+                };
                 let Some(registration) = active.as_ref() else {
                     reject(&outbox, "还没登记就想查询");
                     break "未登记就查询";
@@ -999,12 +1010,7 @@ async fn handle_signal_io(
                 ) || !reg.take_node_lookup(remote_ip, &config)
                 {
                     drop(reg);
-                    if !send_or_close(
-                        &outbox,
-                        SignalMessage::Error {
-                            reason: SHORT_LOOKUP_UNAVAILABLE.into(),
-                        },
-                    ) {
+                    if !reject_lookup(SHORT_LOOKUP_UNAVAILABLE.into()) {
                         break "待写队列已满";
                     }
                     continue;
@@ -1012,12 +1018,7 @@ async fn handle_signal_io(
 
                 if me == target {
                     drop(reg);
-                    if !send_or_close(
-                        &outbox,
-                        SignalMessage::Error {
-                            reason: "别查自己".into(),
-                        },
-                    ) {
+                    if !reject_lookup("别查自己".into()) {
                         break "待写队列已满";
                     }
                     continue;
@@ -1063,7 +1064,9 @@ async fn handle_signal_io(
                         && !reg.store_recovery(key, target, candidates, config.max_pending_lookups)
                     {
                         drop(reg);
-                        reject(&outbox, "恢复候选数量已达上限");
+                        if !reject_lookup("恢复候选数量已达上限".into()) {
+                            break "待写队列已满";
+                        }
                         continue;
                     }
                     reg.try_pair(me, target, config.max_candidates);
@@ -1077,27 +1080,17 @@ async fn handle_signal_io(
                 if !already_waiting {
                     if reg.pending_count(key) >= config.max_pending_lookups {
                         drop(reg);
-                        if !send_or_close(
-                            &outbox,
-                            SignalMessage::Error {
-                                reason: format!(
-                                    "挂起的查询过多（上限 {}）",
-                                    config.max_pending_lookups
-                                ),
-                            },
-                        ) {
+                        if !reject_lookup(format!(
+                            "挂起的查询过多（上限 {}）",
+                            config.max_pending_lookups
+                        )) {
                             break "待写队列已满";
                         }
                         continue;
                     }
                     if reg.waiter_entries() >= config.max_waiter_entries {
                         drop(reg);
-                        if !send_or_close(
-                            &outbox,
-                            SignalMessage::Error {
-                                reason: "服务器等待队列已满".into(),
-                            },
-                        ) {
+                        if !reject_lookup("服务器等待队列已满".into()) {
                             break "待写队列已满";
                         }
                         continue;
@@ -1107,7 +1100,9 @@ async fn handle_signal_io(
                     && !reg.store_recovery(key, target, candidates, config.max_pending_lookups)
                 {
                     drop(reg);
-                    reject(&outbox, "恢复候选数量已达上限");
+                    if !reject_lookup("恢复候选数量已达上限".into()) {
+                        break "待写队列已满";
+                    }
                     continue;
                 }
                 if !already_waiting {

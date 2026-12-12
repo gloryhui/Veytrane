@@ -205,7 +205,7 @@ pub struct SignalingClient {
     short_id: Option<ShortId>,
     server: String,
     /// 出站消息：前台方法 + 心跳任务都往这里投。
-    outgoing: mpsc::Sender<SignalMessage>,
+    outgoing: mpsc::Sender<(SignalMessage, Option<u64>)>,
     /// reader 任务投递进来的服务器消息。
     events: mpsc::Receiver<SignalMessage>,
     recovery_signer: Option<RecoverySigner>,
@@ -555,7 +555,7 @@ impl SignalingClient {
             "已登记到信令服务器（已通过私钥挑战认证）"
         );
 
-        let (outgoing, outbox) = mpsc::channel::<SignalMessage>(OUTBOX_CAPACITY);
+        let (outgoing, outbox) = mpsc::channel(OUTBOX_CAPACITY);
         let (events_tx, events) = mpsc::channel::<SignalMessage>(CLIENT_EVENT_CAPACITY);
 
         let writer = tokio::spawn(client_writer_loop(
@@ -595,7 +595,7 @@ impl SignalingClient {
             return Err(Error::Discovery("信令服务器/客户端不支持短设备 ID".into()));
         }
         self.outgoing
-            .try_send(SignalMessage::LookupShort { short_id })
+            .try_send((SignalMessage::LookupShort { short_id }, None))
             .map_err(|_| Error::Discovery(SHORT_LOOKUP_UNAVAILABLE.into()))
     }
 
@@ -614,9 +614,25 @@ impl SignalingClient {
     /// disconnects through one event loop. The legacy [`Self::lookup`] helper remains
     /// available to one-shot CLI callers.
     pub async fn request_lookup(&self, peer: NodeId) -> Result<()> {
+        self.enqueue_lookup(peer, None)
+    }
+
+    fn enqueue_lookup(&self, peer: NodeId, generation: Option<u64>) -> Result<()> {
         self.outgoing
-            .try_send(SignalMessage::Lookup { node_id: peer })
+            .try_send((SignalMessage::Lookup { node_id: peer }, generation))
             .map_err(|error| Error::Discovery(format!("信令查询队列不可用: {error}")))
+    }
+
+    pub fn request_peer_candidates(
+        &self,
+        peer: NodeId,
+        generation: u64,
+        recovery: Option<&[Candidate]>,
+    ) -> Result<()> {
+        match recovery {
+            Some(candidates) => self.enqueue_recovery(peer, candidates, Some(generation)),
+            None => self.enqueue_lookup(peer, Some(generation)),
+        }
     }
 
     #[doc(hidden)]
@@ -624,6 +640,15 @@ impl SignalingClient {
         &self,
         peer: NodeId,
         candidates: &[Candidate],
+    ) -> Result<()> {
+        self.enqueue_recovery(peer, candidates, None)
+    }
+
+    fn enqueue_recovery(
+        &self,
+        peer: NodeId,
+        candidates: &[Candidate],
+        generation: Option<u64>,
     ) -> Result<()> {
         let signer = self
             .recovery_signer
@@ -647,7 +672,7 @@ impl SignalingClient {
             signature: signer.identity.sign(&payload).to_bytes().to_vec(),
         };
         self.outgoing
-            .try_send(message)
+            .try_send((message, generation))
             .map_err(|error| Error::Discovery(format!("信令查询队列不可用: {error}")))?;
         *sequence = next;
         Ok(())
@@ -767,7 +792,7 @@ impl SignalingClient {
     /// 往 writer 任务投递一条消息；writer 已经退出说明连接断了。
     async fn send(&self, message: SignalMessage) -> Result<()> {
         self.outgoing
-            .send(message)
+            .send((message, None))
             .await
             .map_err(|_| Error::Discovery("信令连接已断开，无法发送".into()))
     }
@@ -776,7 +801,7 @@ impl SignalingClient {
 /// 客户端 writer 任务：串行写出站消息，并周期发心跳。
 async fn client_writer_loop(
     mut writer: SignalWrite,
-    mut outgoing: mpsc::Receiver<SignalMessage>,
+    mut outgoing: mpsc::Receiver<(SignalMessage, Option<u64>)>,
     heartbeat_interval: Option<Duration>,
     observer: Option<SignalClientObserver>,
 ) {
@@ -788,7 +813,7 @@ async fn client_writer_loop(
     });
 
     loop {
-        let (message, heartbeat_started) = tokio::select! {
+        let ((message, generation), heartbeat_started) = tokio::select! {
             maybe = outgoing.recv() => match maybe {
                 Some(message) => (message, None),
                 // 所有发送端都没了（客户端被 drop）。
@@ -801,10 +826,10 @@ async fn client_writer_loop(
                     }
                     None => std::future::pending::<()>().await,
                 }
-            } => (SignalMessage::Ping, Some(tokio::time::Instant::now())),
+            } => ((SignalMessage::Ping, None), Some(tokio::time::Instant::now())),
         };
 
-        let payload = match message.encode() {
+        let payload = match message.encode_request(generation) {
             Ok(payload) => payload,
             Err(err) => {
                 if let Some(started) = heartbeat_started {

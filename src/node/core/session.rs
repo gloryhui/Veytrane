@@ -4410,28 +4410,39 @@ async fn run_session<B>(
                         }
                     }
                 }
-                SignalMessage::Error { reason } => {
+                SignalMessage::LookupRejected {
+                    node_id: peer,
+                    generation,
+                    reason,
+                } => {
                     let detail = format!("信令查询失败：{reason}");
-                    for (peer, generation) in peers.pending_peers() {
-                        if peers.transition(peer, generation, PeerLifecycle::Failed(detail.clone()))
-                        {
-                            fresh_lookup_peers.remove(&peer);
-                            fail_peer_tunnels(
-                                peer,
-                                &detail,
-                                &running_tunnels,
-                                &mut forced_tunnel_errors,
-                            );
-                            emit_peer_state(
-                                &events,
-                                peer,
-                                generation,
-                                PeerLifecycle::Failed(detail.clone()),
-                            )
-                            .await;
-                        }
+                    let state = PeerLifecycle::Failed(detail.clone());
+                    if peers.state(peer) == Some(&PeerLifecycle::PeerPending)
+                        && peers.transition(peer, generation, state.clone())
+                    {
+                        queued_lookups.retain(|entry| *entry != (peer, generation));
+                        fresh_lookup_peers.remove(&peer);
+                        events.recovery.lock().unwrap().reset_punch_recovery(peer);
+                        fail_peer_tunnels(
+                            peer,
+                            &detail,
+                            &running_tunnels,
+                            &mut forced_tunnel_errors,
+                        );
+                        emit_peer_state(&events, peer, generation, state).await;
                     }
-                    queued_lookups.clear();
+                }
+                SignalMessage::Error { reason } => {
+                    note(
+                        None,
+                        Some(signal_generation),
+                        Stage::Signal,
+                        Outcome::Failed,
+                        Metrics {
+                            cause: Some(Cause::ProtocolRejected),
+                            ..Default::default()
+                        },
+                    );
                     let _ = events
                         .send(SessionEvent::Diagnostic(format!(
                             "信令服务拒绝请求：{reason}"
@@ -5817,7 +5828,7 @@ async fn request_peer_lookup(
     match recovery.get_mut(&peer) {
         Some(entry) if !entry.network.local_candidates.is_empty() => {
             let candidates = &entry.network.local_candidates;
-            let result = client.request_recovery_lookup(peer, candidates).await;
+            let result = client.request_peer_candidates(peer, generation, Some(candidates));
             note(
                 Some(peer),
                 Some(generation),
@@ -5853,7 +5864,7 @@ async fn request_peer_lookup(
             result
         }
         _ => {
-            let result = client.request_lookup(peer).await;
+            let result = client.request_peer_candidates(peer, generation, None);
             note(
                 Some(peer),
                 Some(generation),

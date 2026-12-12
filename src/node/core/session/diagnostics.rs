@@ -135,7 +135,14 @@ pub(super) fn observe(event: &SessionEvent) {
 }
 
 pub(in crate::node::core) fn failure(reason: &str) -> (Stage, Outcome, Cause, &'static str) {
-    if reason.contains("候选等待超时") {
+    if reason.starts_with("信令查询失败") {
+        (
+            Stage::Lookup,
+            Outcome::Failed,
+            Cause::ProtocolRejected,
+            "信令查询被拒绝",
+        )
+    } else if reason.contains("候选等待超时") {
         (
             Stage::Lookup,
             Outcome::Timeout,

@@ -17,6 +17,7 @@ pub const SHORT_ID_PROTOCOL_VERSION: u32 = 3;
 /// Desktop signaling with signed, peer-scoped recovery candidates.
 pub const RECOVERY_PROTOCOL_VERSION: u32 = 4;
 const RECOVERY_DOMAIN: &[u8] = b"p2p_file/signal-recovery-lookup/v1";
+const LOOKUP_TAG: [u8; 4] = *b"VLG1";
 
 /// 注册 challenge 长度（256 bit）。
 pub const CHALLENGE_LEN: usize = 32;
@@ -170,6 +171,11 @@ pub enum SignalMessage {
         sequence: u64,
         signature: Vec<u8>,
     },
+    LookupRejected {
+        node_id: NodeId,
+        generation: u64,
+        reason: String,
+    },
 }
 
 impl SignalMessage {
@@ -179,6 +185,24 @@ impl SignalMessage {
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         Ok(postcard::from_bytes(bytes)?)
+    }
+
+    pub(crate) fn encode_request(&self, generation: Option<u64>) -> Result<Vec<u8>> {
+        match generation {
+            Some(generation) => Ok(postcard::to_allocvec(&(self, LOOKUP_TAG, generation))?),
+            None => self.encode(),
+        }
+    }
+
+    pub fn decode_request(bytes: &[u8]) -> Result<(Self, Option<u64>)> {
+        let (message, tail) = postcard::take_from_bytes::<Self>(bytes)?;
+        let generation = match &message {
+            Self::Lookup { .. } | Self::RecoveryLookup { .. } if tail.starts_with(&LOOKUP_TAG) => {
+                Some(postcard::from_bytes(&tail[LOOKUP_TAG.len()..])?)
+            }
+            _ => None,
+        };
+        Ok((message, generation))
     }
 
     /// 便于日志阅读的简短名字。
@@ -192,6 +216,7 @@ impl SignalMessage {
             Self::LookupShort { .. } => "LookupShort",
             Self::ShortResolved { .. } => "ShortResolved",
             Self::RecoveryLookup { .. } => "RecoveryLookup",
+            Self::LookupRejected { .. } => "LookupRejected",
             Self::Lookup { .. } => "Lookup",
             Self::PeerCandidates { .. } => "PeerCandidates",
             Self::PeerPending { .. } => "PeerPending",
@@ -200,6 +225,18 @@ impl SignalMessage {
             Self::Error { .. } => "Error",
         }
     }
+}
+
+#[test]
+fn scoped_lookup_keeps_legacy_decoding_and_echoes_the_generation() {
+    let message = SignalMessage::Lookup {
+        node_id: crate::identity::Identity::generate().node_id(),
+    };
+    let bytes = message.encode_request(Some(934)).unwrap();
+    assert_eq!(SignalMessage::decode(&bytes).unwrap(), message);
+    assert_eq!(SignalMessage::decode_request(&bytes).unwrap().1, Some(934));
+    let legacy = message.encode().unwrap();
+    assert_eq!(SignalMessage::decode_request(&legacy).unwrap().1, None);
 }
 
 /// 注册签名载荷。

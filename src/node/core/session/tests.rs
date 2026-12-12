@@ -2607,6 +2607,44 @@ async fn passive_peer_uses_same_registration_and_third_peer_progresses() {
 }
 
 #[tokio::test]
+async fn rejected_lookup_does_not_cancel_another_pending_device() {
+    let (address, server) = start_local_server_with(SignalServerConfig {
+        max_pending_lookups: 1,
+        ..SignalServerConfig::for_tests()
+    })
+    .await;
+    let late = Identity::generate();
+    let first = late.node_id();
+    let second = Identity::generate().node_id();
+    let (client, mut events) = spawn(Identity::generate(), local_config(address)).unwrap();
+    wait_signal_online(&mut events).await;
+    client.connect_peer(first).unwrap();
+    client.connect_peer(second).unwrap();
+    time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let SessionEvent::PeerState {
+                peer,
+                state: PeerLifecycle::Failed(reason),
+                ..
+            } = events.recv().await.unwrap()
+            {
+                assert_eq!(peer, second);
+                assert!(reason.contains("挂起的查询过多"));
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let (remote, _remote_events) = spawn(late, local_config(address)).unwrap();
+    wait_connected(&mut events, &[first]).await;
+    client.shutdown();
+    remote.shutdown();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
 async fn signal_restart_re_registers_the_same_identity_after_bounded_backoff() {
     // Keep one registered listener across epochs. Releasing the port lets
     // parallel fixtures reuse it; cloning/re-registering its socket can spin
