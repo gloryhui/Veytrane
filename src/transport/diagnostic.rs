@@ -533,10 +533,11 @@ pub fn session_attempt_path(
         return;
     }
     write_record(format!(
-        r#"{{"ts_unix_ms":{},"event":"session_attempt","peer":"{}","generation":{},"route_kind":"{}","route":{},"local":"{}","candidates":[{}]}}"#,
+        r#"{{"ts_unix_ms":{},"event":"session_attempt","peer":"{}","generation":{},"connection_id":{},"route_kind":"{}","route":{},"local":"{}","candidates":[{}]}}"#,
         timestamp_ms(),
         peer.to_hex(),
         generation,
+        history::connection_id(peer, generation),
         route_kind,
         route,
         local,
@@ -548,30 +549,45 @@ pub fn session_attempt_path(
 pub fn session_quic(
     peer: NodeId,
     generation: u64,
-    route: u64,
+    route: impl Into<Option<u64>>,
     operation: &'static str,
     outcome: &'static str,
     local: Option<SocketAddr>,
     remote: Option<SocketAddr>,
 ) {
-    let operation_label = match operation {
-        "dial" => "出站",
-        "accept" => "入站",
-        "relay_wait" => "等待中继",
-        "relay_prepare" => "准备中继",
-        _ => operation,
+    let route = route.into();
+    let (stage, operation_label) = match operation {
+        "dial" => (Stage::Dial, "出站"),
+        "accept" => (Stage::Accept, "入站"),
+        "relay_wait" => (Stage::Relay, "等待中继"),
+        "relay_prepare" => (Stage::Relay, "准备中继"),
+        _ => (Stage::Transport, operation),
     };
-    let (level, phase) = match outcome {
-        "start" => (Level::Info, "开始"),
-        "ready" => (Level::Info, "已就绪"),
-        _ => (Level::Warn, "失败"),
+    let (level, phase, result) = match outcome {
+        "start" => (Level::Info, "开始", Outcome::Start),
+        "ready" => (Level::Info, "已就绪", Outcome::Ready),
+        "timeout" => (Level::Warn, "超时", Outcome::Timeout),
+        _ => (Level::Warn, "失败", Outcome::Failed),
     };
+    note(
+        Some(peer),
+        Some(generation),
+        stage,
+        result,
+        Metrics {
+            route,
+            ipv4: remote.map(|address| u64::from(address.is_ipv4())),
+            ipv6: remote.map(|address| u64::from(address.is_ipv6())),
+            ..Default::default()
+        },
+    );
     record(
         Some(peer),
         Some(generation),
         level,
         format_args!(
-            "QUIC {operation_label} · {phase} · 路径 #{route} · 本地 {} · 对端 {}",
+            "QUIC {operation_label} · {phase} · {} · 本地 {} · 对端 {}",
+            route.map_or_else(|| "IP 直连".to_owned(), |number| format!("路径 #{number}")),
             local.map_or_else(|| "未记录".to_owned(), |addr| addr.to_string()),
             remote.map_or_else(|| "未记录".to_owned(), |addr| addr.to_string()),
         ),
@@ -580,11 +596,12 @@ pub fn session_quic(
         return;
     }
     write_record(format!(
-        r#"{{"ts_unix_ms":{},"event":"session_quic","peer":"{}","generation":{},"route":{},"operation":"{}","outcome":"{}","local":{},"remote":{}}}"#,
+        r#"{{"ts_unix_ms":{},"event":"session_quic","peer":"{}","generation":{},"connection_id":{},"route":{},"operation":"{}","outcome":"{}","local":{},"remote":{}}}"#,
         timestamp_ms(),
         peer.to_hex(),
         generation,
-        route,
+        history::connection_id(peer, generation),
+        optional_generation(route),
         operation,
         outcome,
         optional_addr(local),
@@ -620,10 +637,11 @@ pub fn session_winner(
         return;
     }
     write_record(format!(
-        r#"{{"ts_unix_ms":{},"event":"session_winner","peer":"{}","generation":{},"route":{},"route_kind":"{}","local":{},"remote":"{}","path_kind":"{}"}}"#,
+        r#"{{"ts_unix_ms":{},"event":"session_winner","peer":"{}","generation":{},"connection_id":{},"route":{},"route_kind":"{}","local":{},"remote":"{}","path_kind":"{}"}}"#,
         timestamp_ms(),
         peer.to_hex(),
         generation,
+        history::connection_id(peer, generation),
         route,
         route_kind,
         optional_addr(local),

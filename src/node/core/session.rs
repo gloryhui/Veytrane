@@ -112,6 +112,13 @@ impl AttemptProgress {
         if previous.is_ok()
             && let Some((inputs, peer, generation)) = &self.on_punch
         {
+            note(
+                Some(*peer),
+                Some(*generation),
+                Stage::Punch,
+                Outcome::Ready,
+                Metrics::default(),
+            );
             let _ = inputs.try_send(SessionInput::PeerProgress {
                 peer: *peer,
                 generation: *generation,
@@ -3137,7 +3144,7 @@ async fn run_session<B>(
                             continue;
                         }
                         if let Some(client) = signal.as_ref() {
-                            if request_peer_lookup(client, peer, &mut recovery_networks)
+                            if request_peer_lookup(client, peer, generation, &mut recovery_networks)
                                 .await
                                 .is_err()
                             {
@@ -3180,6 +3187,13 @@ async fn run_session<B>(
             }
             Wake::RapidRecoveryExhausted(peer) => {
                 punch_timeouts.remove(&peer);
+                note(
+                    Some(peer),
+                    peers.generation(peer),
+                    Stage::PortRotation,
+                    Outcome::Timeout,
+                    Metrics::default(),
+                );
                 if fresh_lookup_peers.contains(&peer)
                     && (requested_peers.contains(&peer)
                         || peer_connection_updates
@@ -3260,6 +3274,13 @@ async fn run_session<B>(
                 let Some(preparation) =
                     recovery_socket_config(&config.network, active_relay_server.clone())
                 else {
+                    note(
+                        Some(peer),
+                        peers.generation(peer),
+                        Stage::PortRotation,
+                        Outcome::Unavailable,
+                        Metrics::default(),
+                    );
                     let _ = events
                         .send(SessionEvent::Diagnostic(format!(
                             "设备 {} 需要刷新候选，但固定本地端口与手工广告地址无法安全并行轮换",
@@ -3270,6 +3291,13 @@ async fn run_session<B>(
                 };
                 rotation_request = rotation_request.wrapping_add(1);
                 let request = rotation_request;
+                note(
+                    Some(peer),
+                    peers.generation(peer),
+                    Stage::PortRotation,
+                    Outcome::Start,
+                    Metrics::default(),
+                );
                 let rotation_reason = if rapid {
                     RotationRequest::RapidRound(request)
                 } else {
@@ -3348,6 +3376,13 @@ async fn run_session<B>(
                     }
                 };
                 if !valid_request {
+                    note(
+                        Some(peer),
+                        peers.generation(peer),
+                        Stage::PortRotation,
+                        Outcome::Cancelled,
+                        Metrics::default(),
+                    );
                     if let Ok(network) = result {
                         network.close();
                     }
@@ -3355,12 +3390,35 @@ async fn run_session<B>(
                 }
                 let prepared = match result {
                     Ok(prepared) if prepared.local_candidates.is_empty() => {
+                        note(
+                            Some(peer),
+                            peers.generation(peer),
+                            Stage::PortRotation,
+                            Outcome::Unavailable,
+                            Metrics {
+                                cause: Some(Cause::NoPath),
+                                ..Default::default()
+                            },
+                        );
                         prepared.close();
                         warn!(peer = %peer.short(), "恢复 UDP socket 没有可公布的候选");
                         continue;
                     }
                     Ok(prepared) => prepared,
                     Err(error) => {
+                        note(
+                            Some(peer),
+                            peers.generation(peer),
+                            Stage::PortRotation,
+                            Outcome::Failed,
+                            Metrics {
+                                os_error: match &error {
+                                    Error::Io(error) => error.raw_os_error(),
+                                    _ => None,
+                                },
+                                ..Default::default()
+                            },
+                        );
                         warn!(peer = %peer.short(), %error, "peer transport recovery network preparation failed");
                         let _ = events
                             .send(SessionEvent::Diagnostic(format!(
@@ -3447,6 +3505,17 @@ async fn run_session<B>(
                     continue;
                 };
                 fresh_lookup_peers.insert(peer);
+                note(
+                    Some(peer),
+                    Some(generation),
+                    Stage::PortRotation,
+                    Outcome::Ready,
+                    Metrics {
+                        route: Some(route),
+                        elapsed_ms: started.map(|instant| instant.elapsed().as_millis() as u64),
+                        ..Default::default()
+                    },
+                );
                 emit_peer_state(&events, peer, generation, PeerLifecycle::PeerPending).await;
                 if let Some(started) = started {
                     recovery_timings.insert(peer, started);
@@ -3460,7 +3529,7 @@ async fn run_session<B>(
                         .await;
                 }
                 if let Some(client) = signal.as_ref() {
-                    if request_peer_lookup(client, peer, &mut recovery_networks)
+                    if request_peer_lookup(client, peer, generation, &mut recovery_networks)
                         .await
                         .is_err()
                     {
@@ -3982,6 +4051,13 @@ async fn run_session<B>(
                 }
                 SignalMessage::PeerPending { node_id } => {
                     if peers.state(node_id) == Some(&PeerLifecycle::PeerPending) {
+                        note(
+                            Some(node_id),
+                            peers.generation(node_id),
+                            Stage::Lookup,
+                            Outcome::Waiting,
+                            Metrics::default(),
+                        );
                         emit_peer_state(
                             &events,
                             node_id,
@@ -4053,6 +4129,13 @@ async fn run_session<B>(
                                 direct_dialing.remove(&node_id);
                                 deferred_candidates.remove(&node_id);
                                 peers.transition(node_id, generation, PeerLifecycle::Disconnected);
+                                note(
+                                    Some(node_id),
+                                    Some(generation),
+                                    Stage::Punch,
+                                    Outcome::Cancelled,
+                                    Metrics::default(),
+                                );
                                 record_log(
                                     Some(node_id),
                                     Some(generation),
@@ -4373,8 +4456,13 @@ async fn run_session<B>(
                                 queued_lookups.push_front((peer, generation));
                                 break;
                             };
-                            if let Err(error) =
-                                request_peer_lookup(client, peer, &mut recovery_networks).await
+                            if let Err(error) = request_peer_lookup(
+                                client,
+                                peer,
+                                generation,
+                                &mut recovery_networks,
+                            )
+                            .await
                             {
                                 warn!(%error, "发送待处理 lookup 失败");
                                 queued_lookups.push_front((peer, generation));
@@ -5406,8 +5494,13 @@ async fn run_session<B>(
                         } else if let Some(attempt) = peer_attempts.get(&peer)
                             && peers.is_current(peer, attempt.generation)
                             && attempt.progress.is_probing()
-                            && let Err(error) =
-                                request_peer_lookup(client, peer, &mut recovery_networks).await
+                            && let Err(error) = request_peer_lookup(
+                                client,
+                                peer,
+                                attempt.generation,
+                                &mut recovery_networks,
+                            )
+                            .await
                         {
                             warn!(peer = %peer.short(), %error, "补发恢复候选失败");
                         }
@@ -5678,12 +5771,30 @@ async fn run_session<B>(
 async fn request_peer_lookup(
     client: &SignalingClient,
     peer: NodeId,
+    generation: u64,
     recovery: &mut HashMap<NodeId, RecoveryNetwork>,
 ) -> Result<()> {
+    let started = time::Instant::now();
     match recovery.get_mut(&peer) {
         Some(entry) if !entry.network.local_candidates.is_empty() => {
             let candidates = &entry.network.local_candidates;
             let result = client.request_recovery_lookup(peer, candidates).await;
+            note(
+                Some(peer),
+                Some(generation),
+                Stage::Republish,
+                if result.is_ok() {
+                    Outcome::Queued
+                } else {
+                    Outcome::Failed
+                },
+                Metrics {
+                    route: Some(entry.route),
+                    count: Some(candidates.len() as u64),
+                    elapsed_ms: Some(started.elapsed().as_millis() as u64),
+                    ..Default::default()
+                },
+            );
             if result.is_ok() {
                 entry.last_published = Some(time::Instant::now());
                 let addresses = candidates
@@ -5692,7 +5803,7 @@ async fn request_peer_lookup(
                     .collect::<Vec<_>>();
                 record_log(
                     Some(peer),
-                    None,
+                    Some(generation),
                     LogLevel::Info,
                     format_args!(
                         "恢复候选已交给信令发送队列 · 路径 #{} · {addresses:?}",
@@ -5702,7 +5813,24 @@ async fn request_peer_lookup(
             }
             result
         }
-        _ => client.request_lookup(peer).await,
+        _ => {
+            let result = client.request_lookup(peer).await;
+            note(
+                Some(peer),
+                Some(generation),
+                Stage::Lookup,
+                if result.is_ok() {
+                    Outcome::Queued
+                } else {
+                    Outcome::Failed
+                },
+                Metrics {
+                    elapsed_ms: Some(started.elapsed().as_millis() as u64),
+                    ..Default::default()
+                },
+            );
+            result
+        }
     }
 }
 

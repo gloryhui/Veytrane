@@ -39,12 +39,36 @@ pub(super) fn dial(
                 let identity = identity.clone();
                 candidates.spawn(async move {
                     time::sleep(crate::net::race::CANDIDATE_STAGGER * index as u32).await;
-                    time::timeout(
+                    let local = endpoint.local_addr().ok();
+                    udp_diag::session_quic(
+                        peer,
+                        generation,
+                        None,
+                        "dial",
+                        "start",
+                        local,
+                        Some(address),
+                    );
+                    let result = time::timeout(
                         crate::net::race::PATH_TIMEOUT,
                         PreparedTransport::dial(&endpoint, address, &identity, peer),
                     )
-                    .await
-                    .map_err(|_| Error::Transport("IP直连身份握手超时".into()))?
+                    .await;
+                    let outcome = match &result {
+                        Ok(Ok(_)) => "ready",
+                        Ok(Err(_)) => "failed",
+                        Err(_) => "timeout",
+                    };
+                    udp_diag::session_quic(
+                        peer,
+                        generation,
+                        None,
+                        "dial",
+                        outcome,
+                        local,
+                        Some(address),
+                    );
+                    result.map_err(|_| Error::Transport("IP直连身份握手超时".into()))?
                 });
             }
             let guard = crate::net::race::finish_prepared_guard(candidates)
@@ -81,12 +105,13 @@ pub(super) async fn identify(
 ) {
     // Remote address / discovery TXT records do not establish an identity. Only the
     // existing signed TLS-exporter handshake is allowed to produce a peer ID.
-    if let Ok(Ok((peer, prepared))) = time::timeout(
+    let started = time::Instant::now();
+    let result = time::timeout(
         crate::net::race::PATH_TIMEOUT,
         PreparedTransport::accept_identified(incoming, &identity),
     )
-    .await
-    {
+    .await;
+    if let Ok(Ok((peer, prepared))) = result {
         let _ = inputs
             .send(SessionInput::DirectIdentified {
                 route,
@@ -95,6 +120,23 @@ pub(super) async fn identify(
                 permit,
             })
             .await;
+    } else {
+        note(
+            None,
+            None,
+            Stage::Accept,
+            if result.is_err() {
+                Outcome::Timeout
+            } else {
+                Outcome::Failed
+            },
+            Metrics {
+                route: Some(route),
+                elapsed_ms: Some(started.elapsed().as_millis() as u64),
+                cause: Some(Cause::IdentityFailed),
+                ..Default::default()
+            },
+        );
     }
 }
 
@@ -112,10 +154,13 @@ pub(super) async fn accept(
     _permit: tokio::sync::OwnedSemaphorePermit,
 ) {
     let result = time::timeout(Duration::from_secs(20), async {
-        let guard = prepared
-            .wait_for_selection()
-            .await
-            .map_err(|e| e.to_string())?;
+        let attempt = diagnostics::Attempt::new(peer, generation, None);
+        attempt.event(Stage::Accept, Outcome::Start, None);
+        let guard = prepared.wait_for_selection().await.map_err(|error| {
+            attempt.event(Stage::Accept, Outcome::Failed, None);
+            error.to_string()
+        })?;
+        attempt.event(Stage::Accept, Outcome::Ready, None);
         finish_peer_transport(
             peer,
             generation,
