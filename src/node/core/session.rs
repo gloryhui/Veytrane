@@ -4072,13 +4072,6 @@ async fn run_session<B>(
             }
             Wake::Signal(Ok(message)) => match message {
                 SignalMessage::Pong => {
-                    note(
-                        None,
-                        Some(signal_generation),
-                        Stage::Heartbeat,
-                        Outcome::Ready,
-                        Metrics::default(),
-                    );
                     let _ = events
                         .send(SessionEvent::Diagnostic("信令心跳已确认".into()))
                         .await;

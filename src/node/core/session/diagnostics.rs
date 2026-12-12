@@ -30,6 +30,7 @@ pub(super) fn signal(generation: u64, event: SignalClientEvent) {
         Metrics {
             elapsed_ms: Some(elapsed),
             os_error: event.os_code,
+            outbound: (stage == Stage::Heartbeat).then_some(true),
             ..Default::default()
         },
     );

@@ -31,25 +31,37 @@ impl Heartbeat {
         let Some(client) = client else {
             return std::future::pending().await;
         };
-        let result = time::timeout_at(self.last_pong + self.timeout, client.next_event()).await;
-        match result {
-            Ok(Ok(SignalMessage::Pong)) => {
-                self.last_pong = time::Instant::now();
-                Ok(SignalMessage::Pong)
-            }
-            Ok(message) => message,
-            Err(_) => {
+        tokio::select! {
+            biased;
+            _ = time::sleep_until(self.last_pong + self.timeout) => {
                 note(
                     None,
                     Some(generation),
                     Stage::Heartbeat,
                     Outcome::Timeout,
                     Metrics {
+                        inbound: Some(true),
                         elapsed_ms: Some(self.last_pong.elapsed().as_millis() as u64),
                         ..Default::default()
                     },
                 );
                 Err(Error::Discovery("信令心跳响应超时".into()))
+            }
+            message = client.next_event() => {
+                if matches!(message, Ok(SignalMessage::Pong)) {
+                    self.last_pong = time::Instant::now();
+                    note(
+                        None,
+                        Some(generation),
+                        Stage::Heartbeat,
+                        Outcome::Ready,
+                        Metrics {
+                            inbound: Some(true),
+                            ..Default::default()
+                        },
+                    );
+                }
+                message
             }
         }
     }
